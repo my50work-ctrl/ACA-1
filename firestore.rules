@@ -1,0 +1,446 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // === Core Primitives ===
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'pizzinomcgory@gmail.com';
+    }
+
+    function hasUserDoc() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function currentUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (isVerifiedUser() && hasUserDoc() && currentUserData().role == 'admin' && currentUserData().active == true);
+    }
+
+    function isClerk() {
+      return isAdmin() || (isVerifiedUser() && hasUserDoc() && currentUserData().role == 'clerk' && currentUserData().active == true);
+    }
+
+    function isWarehouse() {
+      return isAdmin() || (isVerifiedUser() && hasUserDoc() && currentUserData().role == 'warehouse' && currentUserData().active == true);
+    }
+
+    function isStaff() {
+      return isAdmin() || (isVerifiedUser() && hasUserDoc() && currentUserData().role in ['admin', 'clerk', 'warehouse'] && currentUserData().active == true);
+    }
+
+    function isValidStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidDateStr(val) {
+      return val is string && val.size() == 10 && val.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    // === Entity Validation Blueprints ===
+    function isValidUserProfile(d) {
+      return d.keys().hasAll(['workspaceId', 'uid', 'email', 'displayName', 'role', 'active', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['workspaceId', 'uid', 'email', 'displayName', 'role', 'active', 'createdAt', 'updatedAt'])
+        && d.workspaceId == 'main'
+        && isValidId(d.uid)
+        && isValidStr(d.email, 3, 200)
+        && isValidStr(d.displayName, 1, 80)
+        && d.role in ['admin', 'clerk', 'warehouse']
+        && d.active is bool
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidSupplier(d) {
+      return d.keys().hasAll(['workspaceId', 'id', 'name', 'contact', 'phone', 'note', 'active', 'createdBy', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['workspaceId', 'id', 'name', 'contact', 'phone', 'note', 'active', 'createdBy', 'createdAt', 'updatedAt'])
+        && d.workspaceId == 'main'
+        && isValidId(d.id)
+        && isValidStr(d.name, 1, 120)
+        && isValidStr(d.contact, 0, 80)
+        && isValidStr(d.phone, 0, 40)
+        && isValidStr(d.note, 0, 300)
+        && d.active is bool
+        && isValidId(d.createdBy)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidProject(d) {
+      return d.keys().hasAll(['workspaceId', 'id', 'code', 'name', 'note', 'createdBy', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['workspaceId', 'id', 'code', 'name', 'note', 'createdBy', 'createdAt', 'updatedAt'])
+        && d.workspaceId == 'main'
+        && isValidId(d.id)
+        && isValidStr(d.code, 1, 30)
+        && isValidStr(d.name, 1, 80)
+        && isValidStr(d.note, 0, 300)
+        && isValidId(d.createdBy)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidOrder(d) {
+      return d.keys().hasAll(['workspaceId', 'id', 'supplierId', 'supplierName', 'orderNo', 'orderDate', 'plannedDeliveryDate', 'projectCode', 'note', 'importBatchId', 'createdBy', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['workspaceId', 'id', 'supplierId', 'supplierName', 'orderNo', 'orderDate', 'plannedDeliveryDate', 'projectCode', 'note', 'importBatchId', 'createdBy', 'createdAt', 'updatedAt'])
+        && d.workspaceId == 'main'
+        && isValidId(d.id)
+        && isValidId(d.supplierId)
+        && isValidStr(d.supplierName, 1, 120)
+        && isValidStr(d.orderNo, 1, 80)
+        && isValidDateStr(d.orderDate)
+        && isValidDateStr(d.plannedDeliveryDate)
+        && isValidStr(d.projectCode, 0, 30)
+        && isValidStr(d.note, 0, 500)
+        && isValidStr(d.importBatchId, 0, 128)
+        && isValidId(d.createdBy)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidOrderItem(d) {
+      return d.keys().hasAll(['workspaceId', 'id', 'orderId', 'supplierId', 'supplierName', 'orderNo', 'projectCode', 'modelCode', 'orderQty', 'cancelledQty', 'status', 'note', 'importBatchId', 'createdBy', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['workspaceId', 'id', 'orderId', 'supplierId', 'supplierName', 'orderNo', 'projectCode', 'modelCode', 'orderQty', 'cancelledQty', 'status', 'note', 'importBatchId', 'createdBy', 'createdAt', 'updatedAt'])
+        && d.workspaceId == 'main'
+        && isValidId(d.id)
+        && isValidId(d.orderId)
+        && isValidId(d.supplierId)
+        && isValidStr(d.supplierName, 1, 120)
+        && isValidStr(d.orderNo, 1, 80)
+        && isValidStr(d.projectCode, 0, 30)
+        && isValidStr(d.modelCode, 1, 100)
+        && d.orderQty is number && d.orderQty > 0 && d.orderQty <= 100000000
+        && d.cancelledQty is number && d.cancelledQty >= 0 && d.cancelledQty <= d.orderQty
+        && d.status in ['全未交', '有尾数', '取消尾数', '已完结在仓', '已完结出货']
+        && isValidStr(d.note, 0, 500)
+        && isValidStr(d.importBatchId, 0, 128)
+        && isValidId(d.createdBy)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidStockMovement(d) {
+      return d.keys().hasAll(['workspaceId', 'id', 'orderItemId', 'orderId', 'supplierId', 'supplierName', 'orderNo', 'modelCode', 'type', 'date', 'qty', 'note', 'isAnomaly', 'anomalyType', 'importBatchId', 'createdBy', 'createdByName', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['workspaceId', 'id', 'orderItemId', 'orderId', 'supplierId', 'supplierName', 'orderNo', 'modelCode', 'type', 'date', 'qty', 'note', 'isAnomaly', 'anomalyType', 'importBatchId', 'createdBy', 'createdByName', 'createdAt', 'updatedAt'])
+        && d.workspaceId == 'main'
+        && isValidId(d.id)
+        && isValidId(d.orderItemId)
+        && isValidId(d.orderId)
+        && isValidId(d.supplierId)
+        && isValidStr(d.supplierName, 1, 120)
+        && isValidStr(d.orderNo, 1, 80)
+        && isValidStr(d.modelCode, 1, 100)
+        && d.type in ['入仓', '装柜']
+        && isValidDateStr(d.date)
+        && d.qty is number && d.qty > 0 && d.qty <= 100000000
+        && isValidStr(d.note, 0, 500)
+        && d.isAnomaly is bool
+        && isValidStr(d.anomalyType, 0, 60)
+        && isValidStr(d.importBatchId, 0, 128)
+        && isValidId(d.createdBy)
+        && isValidStr(d.createdByName, 1, 80)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidTailCancellation(d) {
+      return d.keys().hasAll(['workspaceId', 'id', 'orderItemId', 'orderId', 'supplierId', 'orderNo', 'modelCode', 'cancelQty', 'reason', 'note', 'operatorId', 'operatorName', 'createdAt'])
+        && d.keys().hasOnly(['workspaceId', 'id', 'orderItemId', 'orderId', 'supplierId', 'orderNo', 'modelCode', 'cancelQty', 'reason', 'note', 'operatorId', 'operatorName', 'createdAt'])
+        && d.workspaceId == 'main'
+        && isValidId(d.id)
+        && isValidId(d.orderItemId)
+        && isValidId(d.orderId)
+        && isValidId(d.supplierId)
+        && isValidStr(d.orderNo, 1, 80)
+        && isValidStr(d.modelCode, 1, 100)
+        && d.cancelQty is number && d.cancelQty > 0 && d.cancelQty <= 100000000
+        && isValidStr(d.reason, 0, 200)
+        && isValidStr(d.note, 0, 300)
+        && isValidId(d.operatorId)
+        && isValidStr(d.operatorName, 1, 80)
+        && d.createdAt is timestamp;
+    }
+
+    function isValidAlert(d) {
+      return d.keys().hasAll(['workspaceId', 'id', 'type', 'supplierName', 'orderNo', 'modelCode', 'qty', 'message', 'handleStatus', 'handlerName', 'note', 'createdBy', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['workspaceId', 'id', 'type', 'supplierName', 'orderNo', 'modelCode', 'qty', 'message', 'handleStatus', 'handlerName', 'note', 'createdBy', 'createdAt', 'updatedAt'])
+        && d.workspaceId == 'main'
+        && isValidId(d.id)
+        && d.type in ['超送', '完结后收货', '装柜超库存', '重复流水', '订单不存在', '型号不存在', '取消超未交', '负库存', '日期异常']
+        && isValidStr(d.supplierName, 0, 120)
+        && isValidStr(d.orderNo, 0, 80)
+        && isValidStr(d.modelCode, 0, 100)
+        && d.qty is number && d.qty >= 0 && d.qty <= 100000000
+        && isValidStr(d.message, 1, 400)
+        && d.handleStatus in ['待处理', '已处理']
+        && isValidStr(d.handlerName, 0, 80)
+        && isValidStr(d.note, 0, 300)
+        && isValidId(d.createdBy)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidImportBatch(d) {
+      return d.keys().hasAll(['workspaceId', 'id', 'importType', 'fileName', 'supplierName', 'orderNo', 'successCount', 'errorCount', 'importerName', 'reverted', 'createdBy', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['workspaceId', 'id', 'importType', 'fileName', 'supplierName', 'orderNo', 'successCount', 'errorCount', 'importerName', 'reverted', 'createdBy', 'createdAt', 'updatedAt'])
+        && d.workspaceId == 'main'
+        && isValidId(d.id)
+        && d.importType in ['订单导入', '库存导入']
+        && isValidStr(d.fileName, 1, 200)
+        && isValidStr(d.supplierName, 0, 120)
+        && isValidStr(d.orderNo, 0, 80)
+        && d.successCount is number && d.successCount >= 0 && d.successCount <= 100000
+        && d.errorCount is number && d.errorCount >= 0 && d.errorCount <= 100000
+        && isValidStr(d.importerName, 1, 80)
+        && d.reverted is bool
+        && isValidId(d.createdBy)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidOperationLog(d) {
+      return d.keys().hasAll(['workspaceId', 'id', 'operatorId', 'operatorName', 'operatorRole', 'action', 'targetType', 'targetLabel', 'oldValue', 'newValue', 'createdAt'])
+        && d.keys().hasOnly(['workspaceId', 'id', 'operatorId', 'operatorName', 'operatorRole', 'action', 'targetType', 'targetLabel', 'oldValue', 'newValue', 'createdAt'])
+        && d.workspaceId == 'main'
+        && isValidId(d.id)
+        && isValidId(d.operatorId)
+        && isValidStr(d.operatorName, 1, 80)
+        && d.operatorRole in ['admin', 'clerk', 'warehouse']
+        && isValidStr(d.action, 1, 80)
+        && isValidStr(d.targetType, 1, 60)
+        && isValidStr(d.targetLabel, 1, 160)
+        && isValidStr(d.oldValue, 0, 500)
+        && isValidStr(d.newValue, 0, 500)
+        && d.createdAt is timestamp;
+    }
+
+    // === Collection Rules ===
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isVerifiedUser() && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin() && existing().workspaceId == 'main';
+      allow create: if isValidId(userId)
+        && isVerifiedUser()
+        && isValidUserProfile(incoming())
+        && incoming().uid == request.auth.uid
+        && request.auth.uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (isBootstrappedAdmin() || incoming().role == 'clerk');
+      allow update: if isValidId(userId)
+        && isVerifiedUser()
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (request.auth.uid == userId && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
+        );
+      allow delete: if isValidId(userId) && isAdmin() && userId != request.auth.uid;
+    }
+
+    match /suppliers/{supplierId} {
+      allow get: if isValidId(supplierId) && isStaff();
+      allow list: if isStaff() && existing().workspaceId == 'main';
+      allow create: if isValidId(supplierId)
+        && isClerk()
+        && isValidSupplier(incoming())
+        && incoming().id == supplierId
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(supplierId)
+        && isClerk()
+        && isValidSupplier(incoming())
+        && incoming().id == existing().id
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'contact', 'phone', 'note', 'active', 'updatedAt']);
+      allow delete: if isValidId(supplierId) && isAdmin();
+    }
+
+    match /projects/{projectId} {
+      allow get: if isValidId(projectId) && isStaff();
+      allow list: if isStaff() && existing().workspaceId == 'main';
+      allow create: if isValidId(projectId)
+        && isClerk()
+        && isValidProject(incoming())
+        && incoming().id == projectId
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(projectId)
+        && isClerk()
+        && isValidProject(incoming())
+        && incoming().id == existing().id
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'note', 'updatedAt']);
+      allow delete: if isValidId(projectId) && isAdmin();
+    }
+
+    match /orders/{orderId} {
+      allow get: if isValidId(orderId) && isStaff();
+      allow list: if isStaff() && existing().workspaceId == 'main';
+      allow create: if isValidId(orderId)
+        && isClerk()
+        && isValidOrder(incoming())
+        && incoming().id == orderId
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(orderId)
+        && isClerk()
+        && isValidOrder(incoming())
+        && incoming().id == existing().id
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['supplierId', 'supplierName', 'orderNo', 'orderDate', 'plannedDeliveryDate', 'projectCode', 'note', 'updatedAt']);
+      allow delete: if isValidId(orderId) && isAdmin();
+    }
+
+    match /orderItems/{itemId} {
+      allow get: if isValidId(itemId) && isStaff();
+      allow list: if isStaff() && existing().workspaceId == 'main';
+      allow create: if isValidId(itemId)
+        && isClerk()
+        && isValidOrderItem(incoming())
+        && incoming().id == itemId
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(itemId)
+        && isValidOrderItem(incoming())
+        && incoming().id == existing().id
+        && incoming().orderId == existing().orderId
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isClerk() && incoming().diff(existing()).affectedKeys().hasOnly(['modelCode', 'orderQty', 'cancelledQty', 'status', 'note', 'orderNo', 'projectCode', 'supplierId', 'supplierName', 'updatedAt'])
+          ||
+          isWarehouse() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+        );
+      allow delete: if isValidId(itemId) && isAdmin();
+    }
+
+    match /stockMovements/{movementId} {
+      allow get: if isValidId(movementId) && isStaff();
+      allow list: if isStaff() && existing().workspaceId == 'main';
+      allow create: if isValidId(movementId)
+        && isStaff()
+        && isValidStockMovement(incoming())
+        && incoming().id == movementId
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(movementId)
+        && (isAdmin() || isWarehouse() || isClerk())
+        && isValidStockMovement(incoming())
+        && incoming().id == existing().id
+        && incoming().orderItemId == existing().orderItemId
+        && incoming().orderId == existing().orderId
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['type', 'date', 'qty', 'note', 'isAnomaly', 'anomalyType', 'updatedAt']);
+      allow delete: if isValidId(movementId) && (isAdmin() || isWarehouse());
+    }
+
+    match /tailCancellations/{cancelId} {
+      allow get: if isValidId(cancelId) && isStaff();
+      allow list: if isStaff() && existing().workspaceId == 'main';
+      allow create: if isValidId(cancelId)
+        && isClerk()
+        && isValidTailCancellation(incoming())
+        && incoming().id == cancelId
+        && incoming().operatorId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /alerts/{alertId} {
+      allow get: if isValidId(alertId) && isStaff();
+      allow list: if isStaff() && existing().workspaceId == 'main';
+      allow create: if isValidId(alertId)
+        && isStaff()
+        && isValidAlert(incoming())
+        && incoming().id == alertId
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(alertId)
+        && (isAdmin() || isClerk())
+        && isValidAlert(incoming())
+        && incoming().id == existing().id
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['handleStatus', 'handlerName', 'note', 'updatedAt']);
+      allow delete: if isValidId(alertId) && isAdmin();
+    }
+
+    match /importBatches/{batchId} {
+      allow get: if isValidId(batchId) && isStaff();
+      allow list: if isStaff() && existing().workspaceId == 'main';
+      allow create: if isValidId(batchId)
+        && (isClerk() || isWarehouse())
+        && isValidImportBatch(incoming())
+        && incoming().id == batchId
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(batchId)
+        && isAdmin()
+        && isValidImportBatch(incoming())
+        && incoming().id == existing().id
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['reverted', 'updatedAt']);
+      allow delete: if isValidId(batchId) && isAdmin();
+    }
+
+    match /operationLogs/{logId} {
+      allow get: if isValidId(logId) && isStaff();
+      allow list: if isStaff() && existing().workspaceId == 'main';
+      allow create: if isValidId(logId)
+        && isStaff()
+        && isValidOperationLog(incoming())
+        && incoming().id == logId
+        && incoming().operatorId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "订单管理系统",
+  "description": "面向文员与仓库人员的大字号极简订单管理系统，支持供应商隔离、多次入仓与装柜自动重算、取消尾数、红黄绿状态预警及Excel智能导入导出。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
