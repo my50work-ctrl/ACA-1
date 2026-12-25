@@ -20,6 +20,11 @@ import {
 } from '../utils/excelUtils';
 import { addDaysToDate, getTodayDateStr, isValidDateStr, makeSafeId } from '../utils/orderMath';
 import {
+  buildWorkbookArrayBufferFromMatrix,
+  formatFileSize,
+  saveBinaryFile,
+} from '../utils/fileVault';
+import {
   parseOrderMatrix,
   type ParsedPOHeaderMeta,
   type ParsedPORow,
@@ -49,6 +54,9 @@ interface QueuedPOFile {
   orderNote: string;
   rawRows: ParsedPORow[];
   filterMeta?: SheetFilterMeta;
+  rawBuffer?: ArrayBuffer;
+  fileSize?: number;
+  mimeType?: string;
 }
 
 function buildSamplePOMatrix(): unknown[][] {
@@ -265,7 +273,8 @@ export const ImportOrdersModal: React.FC<ImportOrdersModalProps> = ({
     name: string,
     targetSheet: string,
     matrix: unknown[][],
-    filterMeta?: SheetFilterMeta
+    filterMeta?: SheetFilterMeta,
+    rawFile?: { buffer: ArrayBuffer; size: number; mimeType: string }
   ): QueuedPOFile => {
     const result = parseOrderMatrix(matrix, name);
     return {
@@ -281,6 +290,9 @@ export const ImportOrdersModal: React.FC<ImportOrdersModalProps> = ({
       orderNote: result.meta.orderNote,
       rawRows: result.rows,
       filterMeta,
+      rawBuffer: rawFile?.buffer,
+      fileSize: rawFile?.size,
+      mimeType: rawFile?.mimeType,
     };
   };
 
@@ -290,7 +302,12 @@ export const ImportOrdersModal: React.FC<ImportOrdersModalProps> = ({
     matrix: unknown[][],
     filterMeta?: SheetFilterMeta
   ) => {
-    const entry = buildPOQueueEntry(name, targetSheet, matrix, filterMeta);
+    const sampleBuffer = buildWorkbookArrayBufferFromMatrix(matrix, targetSheet);
+    const entry = buildPOQueueEntry(name, targetSheet, matrix, filterMeta, {
+      buffer: sampleBuffer,
+      size: sampleBuffer.byteLength,
+      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
     setMasterResult(null);
     setMasterFilterMeta(null);
     setQueuedPOFiles((prev) => [...prev, entry]);
@@ -364,7 +381,11 @@ export const ImportOrdersModal: React.FC<ImportOrdersModalProps> = ({
 
     for (const file of fileList) {
       try {
-        const { sheetName: targetSheet, matrix, filterMeta } = await readSpreadsheetMatrix(file);
+        const [rawBuffer, parsedSheet] = await Promise.all([
+          file.arrayBuffer(),
+          readSpreadsheetMatrix(file),
+        ]);
+        const { sheetName: targetSheet, matrix, filterMeta } = parsedSheet;
         if (fileList.length === 1 && queuedPOFiles.length === 0) {
           const probeMaster = parseMasterOrderMatrix(matrix);
           const hasMasterSignals =
@@ -382,7 +403,14 @@ export const ImportOrdersModal: React.FC<ImportOrdersModalProps> = ({
             break;
           }
         }
-        addedEntries.push(buildPOQueueEntry(file.name, targetSheet, matrix, filterMeta));
+        addedEntries.push(
+          buildPOQueueEntry(file.name, targetSheet, matrix, filterMeta, {
+            buffer: rawBuffer,
+            size: file.size || rawBuffer.byteLength,
+            mimeType:
+              file.type || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          })
+        );
       } catch {
         failedNames.push(file.name);
       }
@@ -565,7 +593,7 @@ export const ImportOrdersModal: React.FC<ImportOrdersModalProps> = ({
     if (!masterResult) return [];
     const existingItemKeys = new Set(
       data.orderItems.map(
-        (i) => `${i.supplierId}::${i.orderNo.toUpperCase()}::${i.modelCode.toUpperCase()}`
+        (i) => `${i.supplierId}::${(i.orderNo || '').toUpperCase()}::${(i.modelCode || '').toUpperCase()}`
       )
     );
     const seenKeys = new Set<string>();
@@ -679,12 +707,30 @@ export const ImportOrdersModal: React.FC<ImportOrdersModalProps> = ({
       let submittedRows = 0;
       let firstError = '';
       for (const entry of totalPOValidFiles) {
+        let sourceFileId: string | undefined;
+        let sourceFileSize: number | undefined;
+        let sourceFileMimeType: string | undefined;
+        if (entry.file.rawBuffer) {
+          const newFileId = makeSafeId('pofile');
+          const saved = await saveBinaryFile(
+            newFileId,
+            entry.file.fileName || '采购单导入.xlsx',
+            entry.file.rawBuffer,
+            entry.file.mimeType || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+          );
+          sourceFileId = saved.id;
+          sourceFileSize = saved.size;
+          sourceFileMimeType = saved.mimeType;
+        }
         const res = await submitPendingImport({
           importType: '订单导入',
           fileName: entry.file.fileName || '采购单导入.xlsx',
           supplierName: entry.file.overrideSupplier || entry.validRows[0].supplierName,
           orderNo: entry.file.overrideOrderNo || entry.validRows[0].orderNo,
           errorCount: entry.errorRows.length,
+          sourceFileId,
+          sourceFileSize,
+          sourceFileMimeType,
           payload: {
             kind: 'po',
             orderNote: entry.file.orderNote.trim(),
@@ -712,7 +758,7 @@ export const ImportOrdersModal: React.FC<ImportOrdersModalProps> = ({
       if (submittedFiles > 0) {
         showFeedback(
           'success',
-          `已批量提交 ${submittedFiles} 张采购单（共 ${submittedRows} 行）至「报表 → 待审批排产表」，线下确认排产并审批通过后将流入未交数表和总订单表。`
+          `已批量提交 ${submittedFiles} 张采购单（共 ${submittedRows} 行）及原始 Excel 文件至「报表 → 待审批排产表」，审批通过后将自动归档至「采购订单库」。`
         );
         handleClose();
         if (onSubmittedToReview) onSubmittedToReview();
@@ -1026,7 +1072,14 @@ export const ImportOrdersModal: React.FC<ImportOrdersModalProps> = ({
                     ? `已识别“订购单”格式（表头第 ${parseMeta.headerRowIndex} 行，已跳过合计/条款）`
                     : `已识别普通表格格式（表头第 ${parseMeta.headerRowIndex} 行）`}
                 </span>
-                <span className="text-blue-800">识别列：{parseMeta.headerMatchedColumns.join('、')}</span>
+                <span className="text-blue-800">
+                  识别列：{parseMeta.headerMatchedColumns.join('、')}
+                  {activePOFile.rawBuffer && (
+                    <span className="ml-2 text-emerald-700 font-semibold">
+                      · 原 Excel 已暂存（{formatFileSize(activePOFile.fileSize || activePOFile.rawBuffer.byteLength)}，审批后自动归档）
+                    </span>
+                  )}
+                </span>
               </div>
 
               {formatSheetFilterNotice(activePOFile.filterMeta) && (

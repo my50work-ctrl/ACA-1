@@ -2,48 +2,81 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
+  Archive,
   BarChart3,
+  Boxes,
+  CalendarClock,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   ClipboardCheck,
   ClipboardList,
+  FileCheck2,
   FileSpreadsheet,
+  Flame,
+  FolderArchive,
+  LogIn,
   Menu,
   Package,
+  PackageCheck,
   Plus,
   Search,
   Settings2,
+  ShieldCheck,
   Truck,
+  UserCheck,
   X,
 } from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { DataProvider, useData } from './context/DataContext';
 import { UnfulfilledReport } from './components/UnfulfilledReport';
+import { UrgentOrdersReport } from './components/UrgentOrdersReport';
 import { PendingImportsView } from './components/PendingImportsView';
 import { AllOrdersReport } from './components/AllOrdersReport';
 import { InventoryReport } from './components/InventoryReport';
+import { ProductCatalogView } from './components/ProductCatalogView';
+import { PurchaseOrderArchiveView } from './components/PurchaseOrderArchiveView';
+import { PackingListArchiveView } from './components/PackingListArchiveView';
+import { MonthlyReconciliationView } from './components/MonthlyReconciliationView';
+import { ReconciliationArchiveView } from './components/ReconciliationArchiveView';
+import { InvoiceArchiveView } from './components/InvoiceArchiveView';
 import { AdminAndAlertsView, type AdminSubTab } from './components/AdminAndAlertsView';
+import { AccountLoginModal } from './components/AccountLoginModal';
 import { SupplierCombobox } from './components/SupplierCombobox';
 import { OrderFormModal } from './components/OrderFormModal';
 import { CancelTailModal } from './components/CancelTailModal';
 import { ImportOrdersModal } from './components/ImportOrdersModal';
 import { ImportMovementsModal } from './components/ImportMovementsModal';
-import type { ComputedOrderItem } from './types';
+import {
+  getMonthlySupplierInboundSummary,
+  getPreviousYearMonth,
+  isFirstDayOfMonth,
+} from './utils/reconciliationBilling';
+import type { ComputedOrderItem, PermissionModuleKey } from './types';
 
-type TopTab = 'reports' | 'admin';
-type ReportSubTab = 'pending' | 'unfulfilled' | 'orders' | 'inventory';
+type TopTab =
+  | 'reports'
+  | 'products'
+  | 'reconcile'
+  | 'poArchive'
+  | 'packingArchive'
+  | 'reconcileArchive'
+  | 'invoices'
+  | 'admin';
+type ReportSubTab = 'pending' | 'unfulfilled' | 'urgent' | 'orders' | 'inventory';
 
 const LOGO_URL = '/assets/aistudio/image_9b55f2df.png';
 
 const Workspace: React.FC = () => {
   const {
     loading,
-    currentRole,
+    activeAccount,
+    can,
     data,
     computedItems,
     pendingAlertCount,
     pendingImportCount,
+    pendingProductCount,
     feedbackBanner,
     clearFeedback,
   } = useData();
@@ -52,7 +85,11 @@ const Workspace: React.FC = () => {
   const [adminSubTab, setAdminSubTab] = useState<AdminSubTab>('master');
   const [activeReportTab, setActiveReportTab] = useState<ReportSubTab>('unfulfilled');
   const [reportsMenuOpen, setReportsMenuOpen] = useState(true);
+  const [productsMenuOpen, setProductsMenuOpen] = useState(true);
+  const [archivesMenuOpen, setArchivesMenuOpen] = useState(true);
+  const [adminMenuOpen, setAdminMenuOpen] = useState(true);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [loginModalOpen, setLoginModalOpen] = useState(false);
 
   const [supplierFilter, setSupplierFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
@@ -83,6 +120,72 @@ const Workspace: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [feedbackBanner, feedbackHovered, clearFeedback]);
 
+  // Granular per-module view flags
+  const canViewPending = can('pending', 'view');
+  const canViewUnfulfilled = can('unfulfilled', 'view');
+  const canViewUrgent = can('urgent', 'view');
+  const canViewOrders = can('orders', 'view');
+  const canViewInventory = can('inventory', 'view');
+  const canViewAnyReport =
+    canViewPending || canViewUnfulfilled || canViewUrgent || canViewOrders || canViewInventory;
+
+  const canViewProducts = can('products', 'view');
+  const canViewReconcile = can('reconcile', 'view');
+  const canViewPoArchive = can('poArchive', 'view');
+  const canViewPackingArchive = can('packingArchive', 'view');
+  const canViewReconcileArchive = can('reconcileArchive', 'view');
+  const canViewInvoices = can('invoices', 'view');
+  const canViewAnyArchiveGroup =
+    canViewReconcile ||
+    canViewPoArchive ||
+    canViewPackingArchive ||
+    canViewReconcileArchive ||
+    canViewInvoices;
+
+  const canViewMaster = can('masterData', 'view');
+  const canViewAlerts = can('alertsLogs', 'view');
+  const canViewTransfer = can('dataTransfer', 'view');
+  const canViewAnyAdmin = canViewMaster || canViewAlerts || canViewTransfer;
+
+  // Auto-redirect whenever the logged-in account does not have view permission on the active screen
+  useEffect(() => {
+    const activeModule: PermissionModuleKey =
+      activeTopTab === 'reports'
+        ? activeReportTab
+        : activeTopTab === 'admin'
+          ? adminSubTab === 'master'
+            ? 'masterData'
+            : adminSubTab === 'alerts'
+              ? 'alertsLogs'
+              : 'dataTransfer'
+          : activeTopTab;
+
+    if (can(activeModule, 'view')) return;
+
+    const fallbackOrder: { top: TopTab; report?: ReportSubTab; admin?: AdminSubTab; mod: PermissionModuleKey }[] = [
+      { top: 'reports', report: 'unfulfilled', mod: 'unfulfilled' },
+      { top: 'reports', report: 'urgent', mod: 'urgent' },
+      { top: 'reports', report: 'orders', mod: 'orders' },
+      { top: 'reports', report: 'inventory', mod: 'inventory' },
+      { top: 'reports', report: 'pending', mod: 'pending' },
+      { top: 'products', mod: 'products' },
+      { top: 'reconcile', mod: 'reconcile' },
+      { top: 'poArchive', mod: 'poArchive' },
+      { top: 'packingArchive', mod: 'packingArchive' },
+      { top: 'reconcileArchive', mod: 'reconcileArchive' },
+      { top: 'invoices', mod: 'invoices' },
+      { top: 'admin', admin: 'master', mod: 'masterData' },
+      { top: 'admin', admin: 'alerts', mod: 'alertsLogs' },
+      { top: 'admin', admin: 'transfer', mod: 'dataTransfer' },
+    ];
+    const firstAllowed = fallbackOrder.find((item) => can(item.mod, 'view'));
+    if (firstAllowed) {
+      setActiveTopTab(firstAllowed.top);
+      if (firstAllowed.report) setActiveReportTab(firstAllowed.report);
+      if (firstAllowed.admin) setAdminSubTab(firstAllowed.admin);
+    }
+  }, [activeAccount, activeTopTab, activeReportTab, adminSubTab, can]);
+
   // Scoped KPI summary for the left sidebar report items
   const scopedStats = useMemo(() => {
     const items =
@@ -97,15 +200,40 @@ const Workspace: React.FC = () => {
     const orderIds = new Set(items.map((c) => c.item.orderId));
     const stockSum = items.reduce((s, c) => s + c.currentStock, 0);
     const movementCount = items.reduce((s, c) => s + c.movements.length, 0);
+    const computedMap = new Map(items.map((c) => [c.item.id, c]));
+    let urgentCount = 0;
+    let urgentUnfulfilledSum = 0;
+    for (const u of data.urgentOrders) {
+      const c = computedMap.get(u.orderItemId);
+      if (c && c.unfulfilledQty > 0 && c.status !== '取消尾数') {
+        urgentCount += 1;
+        urgentUnfulfilledSum += c.unfulfilledQty;
+      }
+    }
     return {
       unfulfilledSum,
       overdueCount,
+      urgentCount,
+      urgentUnfulfilledSum,
       orderCount: orderIds.size,
       itemCount: items.length,
       stockSum,
       movementCount,
     };
-  }, [computedItems, supplierFilter]);
+  }, [computedItems, data.urgentOrders, supplierFilter]);
+
+  const reconcileStats = useMemo(() => {
+    const prevMonth = getPreviousYearMonth();
+    const isFirst = isFirstDayOfMonth();
+    const list = getMonthlySupplierInboundSummary(
+      data.stockMovements,
+      data.suppliers,
+      data.reconciliationArchives,
+      prevMonth
+    );
+    const pendingCount = list.filter((x) => !x.alreadyArchived).length;
+    return { prevMonth, isFirst, pendingCount };
+  }, [data.stockMovements, data.suppliers, data.reconciliationArchives]);
 
   const openNewOrder = () => {
     setEditingOrderId(null);
@@ -124,328 +252,587 @@ const Workspace: React.FC = () => {
     setMobileNavOpen(false);
   };
 
+  const selectTopSection = (tab: Exclude<TopTab, 'reports' | 'admin'>) => {
+    setActiveTopTab(tab);
+    setMobileNavOpen(false);
+  };
+
   const selectAdminTab = (sub: AdminSubTab) => {
     setActiveTopTab('admin');
     setAdminSubTab(sub);
     setMobileNavOpen(false);
   };
 
-  const renderSidebarNav = () => (
-    <div className="flex flex-col h-full text-slate-100 select-none">
-      {/* 品牌标志区（ACA 标志 + 订单管理系统） */}
-      <a
-        href="#top"
-        onClick={(e) => {
-          e.preventDefault();
-          selectReportTab('unfulfilled');
-        }}
-        className="px-2.5 py-3 border-b border-slate-800/90 flex items-center gap-2 hover:bg-slate-800/40 transition-colors shrink-0"
-      >
-        <span className="bg-white rounded-md px-1.5 py-1 shadow-xs inline-flex items-center justify-center shrink-0">
-          <img
-            src={LOGO_URL}
-            alt="ACA"
-            className="h-[18px] w-auto object-contain"
-          />
-        </span>
-        <span className="text-[14px] font-bold tracking-tight text-white whitespace-nowrap">
-          订单管理系统
-        </span>
-      </a>
+  const renderSidebarNav = () => {
+    const groupHeaderCls =
+      'w-full px-2.5 py-1.5 rounded-md text-[11.5px] font-semibold tracking-wide text-slate-400 hover:text-slate-200 hover:bg-slate-800/50 flex items-center justify-between transition-colors cursor-pointer';
 
-      {/* 导航菜单区 */}
-      <nav aria-label="主导航" className="flex-1 overflow-y-auto px-2.5 py-3 space-y-2">
-        {/* 分组：报表 */}
-        <div className="space-y-1">
-          <button
-            type="button"
-            onClick={() => {
-              if (activeTopTab !== 'reports') {
-                setActiveTopTab('reports');
-                setReportsMenuOpen(true);
-              } else {
-                setReportsMenuOpen((v) => !v);
-              }
-            }}
-            className={`w-full px-3 py-2 rounded-lg text-sm font-bold flex items-center justify-between transition-colors cursor-pointer ${
-              activeTopTab === 'reports'
-                ? 'text-white bg-slate-800/80'
-                : 'text-slate-300 hover:text-white hover:bg-slate-800/50'
-            }`}
-          >
-            <span className="inline-flex items-center gap-2">
-              <BarChart3 className="w-4 h-4 text-sky-400" />
-              <span>报表</span>
-            </span>
-            {reportsMenuOpen ? (
-              <ChevronDown className="w-4 h-4 text-slate-400" />
-            ) : (
-              <ChevronRight className="w-4 h-4 text-slate-400" />
-            )}
-          </button>
+    const navItemCls = (isActive: boolean, accent: 'blue' | 'rose' = 'blue') =>
+      `group w-full px-2.5 py-2 rounded-lg text-left flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+        isActive
+          ? accent === 'rose'
+            ? 'bg-rose-600 text-white shadow-xs'
+            : 'bg-blue-600 text-white shadow-xs'
+          : 'text-slate-300 hover:bg-slate-800/75 hover:text-white'
+      }`;
 
-          {reportsMenuOpen && (
-            <div className="pl-2 space-y-1.5 pt-0.5">
-              {/* 待审批排产表（预备表，审批通过后流入未交数表与总订单表） */}
+    return (
+      <div className="flex flex-col h-full text-slate-100 select-none">
+        {/* 品牌标志区（ACA 标志 + 订单管理系统） */}
+        <a
+          href="#top"
+          onClick={(e) => {
+            e.preventDefault();
+            selectReportTab('unfulfilled');
+          }}
+          className="px-3.5 py-3 border-b border-slate-800/90 flex items-center gap-2.5 hover:bg-slate-800/40 transition-colors shrink-0"
+        >
+          <span className="bg-white rounded-md px-1.5 py-1 shadow-xs inline-flex items-center justify-center shrink-0">
+            <img
+              src={LOGO_URL}
+              alt="ACA"
+              className="h-[18px] w-auto object-contain"
+            />
+          </span>
+          <span className="text-[14.5px] font-bold tracking-tight text-white whitespace-nowrap">
+            订单管理系统
+          </span>
+        </a>
+
+        {/* 统一折叠分组导航菜单 */}
+        <nav aria-label="主导航" className="flex-1 overflow-y-auto px-2.5 py-3 space-y-3">
+          {/* 1. 报表中心 */}
+          {canViewAnyReport && (
+            <div className="space-y-1">
               <button
                 type="button"
-                onClick={() => selectReportTab('pending')}
-                className={`w-full px-2.5 py-2.5 rounded-xl text-left flex items-center justify-between gap-2 transition-all cursor-pointer ${
-                  activeTopTab === 'reports' && activeReportTab === 'pending'
-                    ? 'bg-gradient-to-r from-violet-600 to-purple-600 text-white shadow-sm ring-1 ring-violet-400/30'
-                    : 'bg-slate-900/60 text-slate-200 hover:bg-slate-800 border border-slate-800/80'
-                }`}
+                aria-expanded={reportsMenuOpen}
+                onClick={() => setReportsMenuOpen((v) => !v)}
+                className={groupHeaderCls}
               >
-                <span className="flex items-center gap-2 min-w-0">
-                  <span
-                    className={`w-7 h-7 rounded-lg inline-flex items-center justify-center shrink-0 ${
-                      activeTopTab === 'reports' && activeReportTab === 'pending'
-                        ? 'bg-white/20 text-white'
-                        : 'bg-violet-500/20 text-violet-300'
-                    }`}
-                  >
-                    <ClipboardCheck className="w-4 h-4" />
-                  </span>
-                  <span className="min-w-0">
-                    <span className="block text-[13px] font-bold leading-tight truncate">待审批排产表</span>
-                    <span
-                      className={`block text-[11px] leading-tight mt-0.5 truncate ${
-                        activeTopTab === 'reports' && activeReportTab === 'pending'
-                          ? 'text-violet-100'
-                          : 'text-slate-400'
-                      }`}
-                    >
-                      {pendingImportCount > 0 ? '待线下确认排产' : '暂无待审批批次'}
-                    </span>
-                  </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <BarChart3 className="w-3.5 h-3.5 text-sky-400" />
+                  <span>报表中心</span>
                 </span>
-                <span
-                  className={`tabular-nums text-base font-extrabold shrink-0 ${
-                    activeTopTab === 'reports' && activeReportTab === 'pending'
-                      ? 'text-white'
-                      : pendingImportCount > 0
-                        ? 'text-violet-300'
-                        : 'text-slate-500'
-                  }`}
-                >
-                  {pendingImportCount}
-                </span>
+                {reportsMenuOpen ? (
+                  <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
+                )}
               </button>
 
-              {/* 未交数表 */}
-              <button
-                type="button"
-                onClick={() => selectReportTab('unfulfilled')}
-                className={`w-full px-2.5 py-2.5 rounded-xl text-left flex items-center justify-between gap-2 transition-all cursor-pointer ${
-                  activeTopTab === 'reports' && activeReportTab === 'unfulfilled'
-                    ? 'bg-gradient-to-r from-amber-600 to-orange-600 text-white shadow-sm ring-1 ring-amber-400/30'
-                    : 'bg-slate-900/60 text-slate-200 hover:bg-slate-800 border border-slate-800/80'
-                }`}
-              >
-                <span className="flex items-center gap-2 min-w-0">
-                  <span
-                    className={`w-7 h-7 rounded-lg inline-flex items-center justify-center shrink-0 ${
-                      activeTopTab === 'reports' && activeReportTab === 'unfulfilled'
-                        ? 'bg-white/20 text-white'
-                        : 'bg-amber-500/20 text-amber-300'
-                    }`}
-                  >
-                    <ClipboardList className="w-4 h-4" />
-                  </span>
-                  <span className="min-w-0">
-                    <span className="block text-sm font-bold leading-tight truncate">未交数表</span>
-                    <span
-                      className={`block text-[11px] tabular-nums leading-tight mt-0.5 truncate ${
-                        activeTopTab === 'reports' && activeReportTab === 'unfulfilled'
-                          ? 'text-amber-100'
-                          : 'text-slate-400'
-                      }`}
+              {reportsMenuOpen && (
+                <div className="space-y-0.5">
+                  {canViewPending && (
+                    <button
+                      type="button"
+                      onClick={() => selectReportTab('pending')}
+                      className={navItemCls(activeTopTab === 'reports' && activeReportTab === 'pending')}
                     >
-                      {scopedStats.overdueCount > 0 ? `逾期 ${scopedStats.overdueCount} 项` : '无逾期'}
-                    </span>
-                  </span>
-                </span>
-                <span
-                  className={`tabular-nums text-base font-extrabold shrink-0 ${
-                    activeTopTab === 'reports' && activeReportTab === 'unfulfilled'
-                      ? 'text-white'
-                      : 'text-amber-400'
-                  }`}
-                >
-                  {scopedStats.unfulfilledSum}
-                </span>
-              </button>
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <ClipboardCheck
+                          className={`w-4 h-4 shrink-0 ${
+                            activeTopTab === 'reports' && activeReportTab === 'pending'
+                              ? 'text-white'
+                              : 'text-violet-400'
+                          }`}
+                        />
+                        <span className="text-[13px] font-semibold whitespace-nowrap">待审批排产表</span>
+                      </span>
+                      <span
+                        className={`tabular-nums text-xs font-bold shrink-0 px-1.5 py-0.5 rounded ${
+                          activeTopTab === 'reports' && activeReportTab === 'pending'
+                            ? 'bg-white/20 text-white'
+                            : pendingImportCount > 0
+                              ? 'bg-violet-500/20 text-violet-300'
+                              : 'text-slate-500'
+                        }`}
+                      >
+                        {pendingImportCount}
+                      </span>
+                    </button>
+                  )}
 
-              {/* 总订单表 */}
-              <button
-                type="button"
-                onClick={() => selectReportTab('orders')}
-                className={`w-full px-2.5 py-2.5 rounded-xl text-left flex items-center justify-between gap-2 transition-all cursor-pointer ${
-                  activeTopTab === 'reports' && activeReportTab === 'orders'
-                    ? 'bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-sm ring-1 ring-blue-400/30'
-                    : 'bg-slate-900/60 text-slate-200 hover:bg-slate-800 border border-slate-800/80'
-                }`}
-              >
-                <span className="flex items-center gap-2 min-w-0">
-                  <span
-                    className={`w-7 h-7 rounded-lg inline-flex items-center justify-center shrink-0 ${
-                      activeTopTab === 'reports' && activeReportTab === 'orders'
-                        ? 'bg-white/20 text-white'
-                        : 'bg-blue-500/20 text-blue-300'
-                    }`}
-                  >
-                    <Truck className="w-4 h-4" />
-                  </span>
-                  <span className="min-w-0">
-                    <span className="block text-sm font-bold leading-tight truncate">总订单表</span>
-                    <span
-                      className={`block text-[11px] tabular-nums leading-tight mt-0.5 truncate ${
-                        activeTopTab === 'reports' && activeReportTab === 'orders'
-                          ? 'text-blue-100'
-                          : 'text-slate-400'
-                      }`}
+                  {canViewUnfulfilled && (
+                    <button
+                      type="button"
+                      onClick={() => selectReportTab('unfulfilled')}
+                      className={navItemCls(activeTopTab === 'reports' && activeReportTab === 'unfulfilled')}
                     >
-                      共 {scopedStats.itemCount} 行明细
-                    </span>
-                  </span>
-                </span>
-                <span
-                  className={`tabular-nums text-base font-extrabold shrink-0 ${
-                    activeTopTab === 'reports' && activeReportTab === 'orders'
-                      ? 'text-white'
-                      : 'text-sky-400'
-                  }`}
-                >
-                  {scopedStats.orderCount}
-                </span>
-              </button>
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <ClipboardList
+                          className={`w-4 h-4 shrink-0 ${
+                            activeTopTab === 'reports' && activeReportTab === 'unfulfilled'
+                              ? 'text-white'
+                              : 'text-amber-400'
+                          }`}
+                        />
+                        <span className="text-[13px] font-semibold whitespace-nowrap">未交数表</span>
+                      </span>
+                      <span
+                        title={scopedStats.overdueCount > 0 ? `逾期 ${scopedStats.overdueCount} 项` : '无逾期'}
+                        className={`tabular-nums text-xs font-bold shrink-0 ${
+                          activeTopTab === 'reports' && activeReportTab === 'unfulfilled'
+                            ? 'text-white'
+                            : 'text-amber-400'
+                        }`}
+                      >
+                        {scopedStats.unfulfilledSum.toLocaleString()}
+                      </span>
+                    </button>
+                  )}
 
-              {/* 库存表 */}
-              <button
-                type="button"
-                onClick={() => selectReportTab('inventory')}
-                className={`w-full px-2.5 py-2.5 rounded-xl text-left flex items-center justify-between gap-2 transition-all cursor-pointer ${
-                  activeTopTab === 'reports' && activeReportTab === 'inventory'
-                    ? 'bg-gradient-to-r from-emerald-600 to-teal-600 text-white shadow-sm ring-1 ring-emerald-400/30'
-                    : 'bg-slate-900/60 text-slate-200 hover:bg-slate-800 border border-slate-800/80'
-                }`}
-              >
-                <span className="flex items-center gap-2 min-w-0">
-                  <span
-                    className={`w-7 h-7 rounded-lg inline-flex items-center justify-center shrink-0 ${
-                      activeTopTab === 'reports' && activeReportTab === 'inventory'
-                        ? 'bg-white/20 text-white'
-                        : 'bg-emerald-500/20 text-emerald-300'
-                    }`}
-                  >
-                    <Package className="w-4 h-4" />
-                  </span>
-                  <span className="min-w-0">
-                    <span className="block text-sm font-bold leading-tight truncate">库存表</span>
-                    <span
-                      className={`block text-[11px] tabular-nums leading-tight mt-0.5 truncate ${
-                        activeTopTab === 'reports' && activeReportTab === 'inventory'
-                          ? 'text-emerald-100'
-                          : 'text-slate-400'
-                      }`}
+                  {canViewUrgent && (
+                    <button
+                      type="button"
+                      onClick={() => selectReportTab('urgent')}
+                      className={navItemCls(
+                        activeTopTab === 'reports' && activeReportTab === 'urgent',
+                        'rose'
+                      )}
                     >
-                      {scopedStats.movementCount} 条流水
-                    </span>
-                  </span>
-                </span>
-                <span
-                  className={`tabular-nums text-base font-extrabold shrink-0 ${
-                    activeTopTab === 'reports' && activeReportTab === 'inventory'
-                      ? 'text-white'
-                      : 'text-emerald-400'
-                  }`}
-                >
-                  {scopedStats.stockSum}
-                </span>
-              </button>
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <Flame
+                          className={`w-4 h-4 shrink-0 ${
+                            activeTopTab === 'reports' && activeReportTab === 'urgent'
+                              ? 'text-white'
+                              : 'text-rose-400'
+                          }`}
+                        />
+                        <span className="text-[13px] font-semibold whitespace-nowrap">急货表</span>
+                      </span>
+                      <span
+                        className={`tabular-nums text-xs font-bold shrink-0 px-1.5 py-0.5 rounded ${
+                          activeTopTab === 'reports' && activeReportTab === 'urgent'
+                            ? 'bg-white/20 text-white'
+                            : scopedStats.urgentCount > 0
+                              ? 'bg-rose-500/20 text-rose-300'
+                              : 'text-slate-500'
+                        }`}
+                      >
+                        {scopedStats.urgentCount}
+                      </span>
+                    </button>
+                  )}
+
+                  {canViewOrders && (
+                    <button
+                      type="button"
+                      onClick={() => selectReportTab('orders')}
+                      className={navItemCls(activeTopTab === 'reports' && activeReportTab === 'orders')}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <Truck
+                          className={`w-4 h-4 shrink-0 ${
+                            activeTopTab === 'reports' && activeReportTab === 'orders'
+                              ? 'text-white'
+                              : 'text-sky-400'
+                          }`}
+                        />
+                        <span className="text-[13px] font-semibold whitespace-nowrap">总订单表</span>
+                      </span>
+                      <span
+                        className={`tabular-nums text-xs font-bold shrink-0 ${
+                          activeTopTab === 'reports' && activeReportTab === 'orders'
+                            ? 'text-white'
+                            : 'text-sky-400'
+                        }`}
+                      >
+                        {scopedStats.orderCount.toLocaleString()}
+                      </span>
+                    </button>
+                  )}
+
+                  {canViewInventory && (
+                    <button
+                      type="button"
+                      onClick={() => selectReportTab('inventory')}
+                      className={navItemCls(activeTopTab === 'reports' && activeReportTab === 'inventory')}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <Package
+                          className={`w-4 h-4 shrink-0 ${
+                            activeTopTab === 'reports' && activeReportTab === 'inventory'
+                              ? 'text-white'
+                              : 'text-emerald-400'
+                          }`}
+                        />
+                        <span className="text-[13px] font-semibold whitespace-nowrap">库存表</span>
+                      </span>
+                      <span
+                        className={`tabular-nums text-xs font-bold shrink-0 ${
+                          activeTopTab === 'reports' && activeReportTab === 'inventory'
+                            ? 'text-white'
+                            : 'text-emerald-400'
+                        }`}
+                      >
+                        {scopedStats.stockSum.toLocaleString()}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
-        </div>
 
-        <div className="border-t border-slate-800/90 my-2" />
+          {/* 2. 产品主数据 */}
+          {canViewProducts && (
+            <div className="pt-2 border-t border-slate-800/80 space-y-1">
+              <button
+                type="button"
+                aria-expanded={productsMenuOpen}
+                onClick={() => setProductsMenuOpen((v) => !v)}
+                className={groupHeaderCls}
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <Boxes className="w-3.5 h-3.5 text-indigo-400" />
+                  <span>产品主数据</span>
+                </span>
+                {productsMenuOpen ? (
+                  <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
+                )}
+              </button>
 
-        {/* 分组：管理后台 */}
-        <div className="space-y-1">
+              {productsMenuOpen && (
+                <div className="space-y-0.5">
+                  <button
+                    type="button"
+                    onClick={() => selectTopSection('products')}
+                    className={navItemCls(activeTopTab === 'products')}
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <Boxes
+                        className={`w-4 h-4 shrink-0 ${
+                          activeTopTab === 'products' ? 'text-white' : 'text-indigo-400'
+                        }`}
+                      />
+                      <span className="text-[13px] font-semibold whitespace-nowrap">产品库</span>
+                    </span>
+                    <span className="flex items-center gap-1 shrink-0 tabular-nums">
+                      {pendingProductCount > 0 && (
+                        <span
+                          title={`待预审 ${pendingProductCount} 项`}
+                          className={`px-1.5 py-0.5 rounded text-[10.5px] font-bold ${
+                            activeTopTab === 'products'
+                              ? 'bg-amber-400 text-slate-950'
+                              : 'bg-amber-500/20 text-amber-300'
+                          }`}
+                        >
+                          审{pendingProductCount}
+                        </span>
+                      )}
+                      <span
+                        className={`text-xs font-bold ${
+                          activeTopTab === 'products' ? 'text-white' : 'text-indigo-400'
+                        }`}
+                      >
+                        {data.productSkus.length.toLocaleString()}
+                      </span>
+                    </span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 3. 对账与档案库 */}
+          {canViewAnyArchiveGroup && (
+            <div className="pt-2 border-t border-slate-800/80 space-y-1">
+              <button
+                type="button"
+                aria-expanded={archivesMenuOpen}
+                onClick={() => setArchivesMenuOpen((v) => !v)}
+                className={groupHeaderCls}
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <FolderArchive className="w-3.5 h-3.5 text-teal-400" />
+                  <span>对账与档案库</span>
+                </span>
+                {archivesMenuOpen ? (
+                  <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
+                )}
+              </button>
+
+              {archivesMenuOpen && (
+                <div className="space-y-0.5">
+                  {canViewReconcile && (
+                    <button
+                      type="button"
+                      onClick={() => selectTopSection('reconcile')}
+                      className={navItemCls(activeTopTab === 'reconcile')}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <CalendarClock
+                          className={`w-4 h-4 shrink-0 ${
+                            activeTopTab === 'reconcile' ? 'text-white' : 'text-teal-400'
+                          }`}
+                        />
+                        <span className="text-[13px] font-semibold whitespace-nowrap">月度对账</span>
+                      </span>
+                      {reconcileStats.pendingCount > 0 && (
+                        <span
+                          className={`tabular-nums text-[11px] font-bold px-1.5 py-0.5 rounded shrink-0 ${
+                            activeTopTab === 'reconcile'
+                              ? 'bg-white/20 text-white'
+                              : 'bg-amber-500/20 text-amber-300'
+                          }`}
+                        >
+                          {reconcileStats.pendingCount}
+                        </span>
+                      )}
+                    </button>
+                  )}
+
+                  {canViewPoArchive && (
+                    <button
+                      type="button"
+                      onClick={() => selectTopSection('poArchive')}
+                      className={navItemCls(activeTopTab === 'poArchive')}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <Archive
+                          className={`w-4 h-4 shrink-0 ${
+                            activeTopTab === 'poArchive' ? 'text-white' : 'text-sky-400'
+                          }`}
+                        />
+                        <span className="text-[13px] font-semibold whitespace-nowrap">采购订单库</span>
+                      </span>
+                      <span
+                        className={`tabular-nums text-xs font-bold shrink-0 ${
+                          activeTopTab === 'poArchive' ? 'text-white' : 'text-sky-400'
+                        }`}
+                      >
+                        {data.poArchives.length}
+                      </span>
+                    </button>
+                  )}
+
+                  {canViewPackingArchive && (
+                    <button
+                      type="button"
+                      onClick={() => selectTopSection('packingArchive')}
+                      className={navItemCls(activeTopTab === 'packingArchive')}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <PackageCheck
+                          className={`w-4 h-4 shrink-0 ${
+                            activeTopTab === 'packingArchive' ? 'text-white' : 'text-cyan-400'
+                          }`}
+                        />
+                        <span className="text-[13px] font-semibold whitespace-nowrap">装箱单库</span>
+                      </span>
+                      <span
+                        className={`tabular-nums text-xs font-bold shrink-0 ${
+                          activeTopTab === 'packingArchive' ? 'text-white' : 'text-cyan-400'
+                        }`}
+                      >
+                        {data.packingListArchives.length}
+                      </span>
+                    </button>
+                  )}
+
+                  {canViewReconcileArchive && (
+                    <button
+                      type="button"
+                      onClick={() => selectTopSection('reconcileArchive')}
+                      className={navItemCls(activeTopTab === 'reconcileArchive')}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <FolderArchive
+                          className={`w-4 h-4 shrink-0 ${
+                            activeTopTab === 'reconcileArchive' ? 'text-white' : 'text-emerald-400'
+                          }`}
+                        />
+                        <span className="text-[13px] font-semibold whitespace-nowrap">对账资料库</span>
+                      </span>
+                      <span
+                        className={`tabular-nums text-xs font-bold shrink-0 ${
+                          activeTopTab === 'reconcileArchive' ? 'text-white' : 'text-emerald-400'
+                        }`}
+                      >
+                        {data.reconciliationArchives.length}
+                      </span>
+                    </button>
+                  )}
+
+                  {canViewInvoices && (
+                    <button
+                      type="button"
+                      onClick={() => selectTopSection('invoices')}
+                      className={navItemCls(activeTopTab === 'invoices')}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <FileCheck2
+                          className={`w-4 h-4 shrink-0 ${
+                            activeTopTab === 'invoices' ? 'text-white' : 'text-indigo-400'
+                          }`}
+                        />
+                        <span className="text-[13px] font-semibold whitespace-nowrap">发票库</span>
+                      </span>
+                      <span
+                        className={`tabular-nums text-xs font-bold shrink-0 ${
+                          activeTopTab === 'invoices' ? 'text-white' : 'text-indigo-400'
+                        }`}
+                      >
+                        {data.invoiceArchives.length}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 4. 管理后台 */}
+          {canViewAnyAdmin && (
+            <div className="pt-2 border-t border-slate-800/80 space-y-1">
+              <button
+                type="button"
+                aria-expanded={adminMenuOpen}
+                onClick={() => setAdminMenuOpen((v) => !v)}
+                className={groupHeaderCls}
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <Settings2 className="w-3.5 h-3.5 text-slate-400" />
+                  <span>管理后台</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  {canViewAlerts && pendingAlertCount > 0 && (
+                    <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold tabular-nums">
+                      {pendingAlertCount}
+                    </span>
+                  )}
+                  {adminMenuOpen ? (
+                    <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
+                  )}
+                </span>
+              </button>
+
+              {adminMenuOpen && (
+                <div className="space-y-0.5">
+                  {canViewMaster && (
+                    <button
+                      type="button"
+                      onClick={() => selectAdminTab('master')}
+                      className={navItemCls(activeTopTab === 'admin' && adminSubTab === 'master')}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <Settings2
+                          className={`w-4 h-4 shrink-0 ${
+                            activeTopTab === 'admin' && adminSubTab === 'master'
+                              ? 'text-white'
+                              : 'text-slate-400'
+                          }`}
+                        />
+                        <span className="text-[13px] font-semibold whitespace-nowrap">基础管理</span>
+                      </span>
+                    </button>
+                  )}
+                  {canViewAlerts && (
+                    <button
+                      type="button"
+                      onClick={() => selectAdminTab('alerts')}
+                      className={navItemCls(activeTopTab === 'admin' && adminSubTab === 'alerts')}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <AlertTriangle
+                          className={`w-4 h-4 shrink-0 ${
+                            activeTopTab === 'admin' && adminSubTab === 'alerts'
+                              ? 'text-white'
+                              : 'text-rose-400'
+                          }`}
+                        />
+                        <span className="text-[13px] font-semibold whitespace-nowrap">预警日志</span>
+                      </span>
+                      {pendingAlertCount > 0 && (
+                        <span
+                          className={`tabular-nums text-[11px] font-bold px-1.5 py-0.5 rounded shrink-0 ${
+                            activeTopTab === 'admin' && adminSubTab === 'alerts'
+                              ? 'bg-white/20 text-white'
+                              : 'bg-rose-500/20 text-rose-300'
+                          }`}
+                        >
+                          {pendingAlertCount}
+                        </span>
+                      )}
+                    </button>
+                  )}
+                  {canViewTransfer && (
+                    <button
+                      type="button"
+                      onClick={() => selectAdminTab('transfer')}
+                      className={navItemCls(activeTopTab === 'admin' && adminSubTab === 'transfer')}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <FileSpreadsheet
+                          className={`w-4 h-4 shrink-0 ${
+                            activeTopTab === 'admin' && adminSubTab === 'transfer'
+                              ? 'text-white'
+                              : 'text-emerald-400'
+                          }`}
+                        />
+                        <span className="text-[13px] font-semibold whitespace-nowrap">数据转移</span>
+                      </span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </nav>
+
+        {/* 当前登录账号与切换账号入口 */}
+        <div className="px-2.5 py-2.5 border-t border-slate-800/90 space-y-2 shrink-0 bg-slate-950/40">
           <button
             type="button"
-            onClick={() => selectAdminTab(adminSubTab)}
-            className={`w-full px-3 py-2.5 rounded-xl text-sm font-bold flex items-center justify-between gap-2 transition-all cursor-pointer ${
-              activeTopTab === 'admin'
-                ? 'bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-sm ring-1 ring-indigo-400/30'
-                : 'text-slate-200 hover:text-white hover:bg-slate-800/70'
-            }`}
+            onClick={() => setLoginModalOpen(true)}
+            className="w-full px-2.5 py-2 rounded-lg bg-slate-800/80 hover:bg-slate-800 border border-slate-700/80 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer"
           >
-            <span className="inline-flex items-center gap-2 min-w-0">
-              <Settings2 className="w-4 h-4 shrink-0 text-indigo-300" />
-              <span className="truncate">管理后台</span>
-            </span>
-            {pendingAlertCount > 0 && (
-              <span className="px-1.5 py-0.5 rounded-full bg-rose-600 text-white text-[10.5px] font-bold tabular-nums shrink-0">
-                {pendingAlertCount}
+            <span className="flex items-center gap-2 min-w-0">
+              <span
+                className={`w-7 h-7 rounded-md inline-flex items-center justify-center shrink-0 ${
+                  activeAccount.isSuperAdmin
+                    ? 'bg-amber-500/20 text-amber-300'
+                    : 'bg-sky-500/20 text-sky-300'
+                }`}
+              >
+                {activeAccount.isSuperAdmin ? (
+                  <ShieldCheck className="w-4 h-4" />
+                ) : (
+                  <UserCheck className="w-4 h-4" />
+                )}
               </span>
-            )}
+              <span className="min-w-0">
+                <span className="block text-xs font-bold text-white truncate">
+                  {activeAccount.displayName}
+                </span>
+                <span className="block text-[10.5px] font-mono text-slate-400 truncate">
+                  @{activeAccount.username}
+                </span>
+              </span>
+            </span>
+            <LogIn className="w-3.5 h-3.5 text-slate-400 shrink-0" />
           </button>
 
-          <div className="pl-2 space-y-1">
-            <button
-              type="button"
-              onClick={() => selectAdminTab('master')}
-              className={`w-full px-3 py-1.5 rounded-lg text-xs font-semibold text-left flex items-center justify-between transition-colors cursor-pointer ${
-                activeTopTab === 'admin' && adminSubTab === 'master'
-                  ? 'bg-slate-800 text-sky-300'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
-              }`}
-            >
-              <span>基础管理</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => selectAdminTab('alerts')}
-              className={`w-full px-3 py-1.5 rounded-lg text-xs font-semibold text-left flex items-center justify-between transition-colors cursor-pointer ${
-                activeTopTab === 'admin' && adminSubTab === 'alerts'
-                  ? 'bg-slate-800 text-rose-300'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
-              }`}
-            >
-              <span>预警日志</span>
-              {pendingAlertCount > 0 && (
-                <span className="text-[11px] font-bold text-rose-400 tabular-nums">
-                  {pendingAlertCount}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => selectAdminTab('transfer')}
-              className={`w-full px-3 py-1.5 rounded-lg text-xs font-semibold text-left flex items-center justify-between transition-colors cursor-pointer ${
-                activeTopTab === 'admin' && adminSubTab === 'transfer'
-                  ? 'bg-slate-800 text-emerald-300'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
-              }`}
-            >
-              <span>数据转移</span>
-            </button>
+          <div className="px-1 text-[10.5px] leading-relaxed text-slate-400">
+            <div>库存 = 累计入仓 − 累计装柜</div>
+            <div>未交 = 有效订单 − 累计入仓</div>
           </div>
         </div>
-      </nav>
-
-      {/* 左侧栏底部简洁口径说明 */}
-      <div className="px-3.5 py-3 border-t border-slate-800/90 text-[11px] leading-relaxed text-slate-400 shrink-0">
-        <div>库存 = 累计入仓 − 累计装柜</div>
-        <div>未交 = 有效订单 − 累计入仓</div>
       </div>
-    </div>
-  );
+    );
+  };
 
   return (
     <div className="min-h-screen w-full bg-[#eef2f6] text-slate-900 flex flex-col md:flex-row">
       {/* 桌面端左侧深海军蓝固定导航栏 */}
-      <aside className="hidden md:flex md:flex-col md:w-[206px] xl:w-[210px] shrink-0 bg-[#0f172a] border-r border-slate-800 md:sticky md:top-0 md:h-screen z-50">
+      <aside className="hidden md:flex md:flex-col md:w-[232px] xl:w-[240px] shrink-0 bg-[#0f172a] border-r border-slate-800 md:sticky md:top-0 md:h-screen z-50">
         {renderSidebarNav()}
       </aside>
 
@@ -535,27 +922,27 @@ const Workspace: React.FC = () => {
               </div>
 
               <div className="flex items-center gap-2 shrink-0 w-full md:w-auto">
-                {currentRole !== 'warehouse' && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={openNewOrder}
-                      className="flex-1 md:flex-none h-8 px-3.5 rounded-lg bg-gradient-to-b from-blue-600 to-blue-700 text-white text-sm font-semibold hover:from-blue-500 hover:to-blue-600 shadow-xs inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap transition-all"
-                    >
-                      <Plus className="w-4 h-4" />
-                      新增订单
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setImportOrdersOpen(true)}
-                      className="flex-1 md:flex-none h-8 px-3 rounded-lg border border-blue-200 bg-blue-50/70 text-blue-900 text-sm font-semibold hover:bg-blue-100 hover:border-blue-300 inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
-                    >
-                      <FileSpreadsheet className="w-4 h-4 text-blue-700" />
-                      导入订单
-                    </button>
-                  </>
+                {can('orders', 'edit') && (
+                  <button
+                    type="button"
+                    onClick={openNewOrder}
+                    className="flex-1 md:flex-none h-8 px-3.5 rounded-lg bg-gradient-to-b from-blue-600 to-blue-700 text-white text-sm font-semibold hover:from-blue-500 hover:to-blue-600 shadow-xs inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap transition-all"
+                  >
+                    <Plus className="w-4 h-4" />
+                    新增订单
+                  </button>
                 )}
-                {pendingImportCount > 0 && (
+                {can('orders', 'upload') && (
+                  <button
+                    type="button"
+                    onClick={() => setImportOrdersOpen(true)}
+                    className="flex-1 md:flex-none h-8 px-3 rounded-lg border border-blue-200 bg-blue-50/70 text-blue-900 text-sm font-semibold hover:bg-blue-100 hover:border-blue-300 inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
+                  >
+                    <FileSpreadsheet className="w-4 h-4 text-blue-700" />
+                    导入订单
+                  </button>
+                )}
+                {canViewPending && pendingImportCount > 0 && (
                   <button
                     type="button"
                     onClick={() => selectReportTab('pending')}
@@ -566,7 +953,7 @@ const Workspace: React.FC = () => {
                     <span>待审批 {pendingImportCount}</span>
                   </button>
                 )}
-                {pendingAlertCount > 0 && (
+                {canViewAlerts && pendingAlertCount > 0 && (
                   <button
                     type="button"
                     onClick={() => selectAdminTab('alerts')}
@@ -601,6 +988,11 @@ const Workspace: React.FC = () => {
                   supplierFilter={supplierFilter}
                   searchQuery={searchQuery}
                 />
+              ) : activeReportTab === 'urgent' ? (
+                <UrgentOrdersReport
+                  supplierFilter={supplierFilter}
+                  searchQuery={searchQuery}
+                />
               ) : activeReportTab === 'orders' ? (
                 <AllOrdersReport
                   supplierFilter={supplierFilter}
@@ -615,6 +1007,31 @@ const Workspace: React.FC = () => {
                   onOpenImportInventory={() => setImportMovementsOpen(true)}
                 />
               )
+            ) : activeTopTab === 'products' ? (
+              <ProductCatalogView />
+            ) : activeTopTab === 'reconcile' ? (
+              <MonthlyReconciliationView
+                onGoToArchive={
+                  canViewReconcileArchive
+                    ? () => selectTopSection('reconcileArchive')
+                    : undefined
+                }
+              />
+            ) : activeTopTab === 'poArchive' ? (
+              <PurchaseOrderArchiveView />
+            ) : activeTopTab === 'packingArchive' ? (
+              <PackingListArchiveView />
+            ) : activeTopTab === 'reconcileArchive' ? (
+              <ReconciliationArchiveView
+                onGoToReconcile={
+                  canViewReconcile ? () => selectTopSection('reconcile') : undefined
+                }
+                onGoToInvoices={
+                  canViewInvoices ? () => selectTopSection('invoices') : undefined
+                }
+              />
+            ) : activeTopTab === 'invoices' ? (
+              <InvoiceArchiveView />
             ) : (
               <AdminAndAlertsView
                 activeSubTab={adminSubTab}
@@ -624,6 +1041,9 @@ const Workspace: React.FC = () => {
           </section>
         </main>
       </div>
+
+      {/* 账号登录与切换弹窗 */}
+      <AccountLoginModal open={loginModalOpen} onClose={() => setLoginModalOpen(false)} />
 
       {/* 业务弹窗 */}
       <OrderFormModal

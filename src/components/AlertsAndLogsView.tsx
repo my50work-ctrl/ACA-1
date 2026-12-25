@@ -29,7 +29,9 @@ function formatLogTime(val: unknown): string {
 }
 
 export const AlertsAndLogsView: React.FC = () => {
-  const { data, currentRole, handleAlert, revertImportBatch, rollbackToSnapshot, showFeedback } = useData();
+  const { data, can, handleAlert, revertImportBatch, rollbackToSnapshot, showFeedback } = useData();
+  const canEditAlerts = can('alertsLogs', 'edit');
+  const canDeleteAlerts = can('alertsLogs', 'delete');
   const [tab, setTab] = useState<'alerts' | 'batches' | 'logs'>('alerts');
   const [handleNoteMap, setHandleNoteMap] = useState<Record<string, string>>({});
   const [confirmRevertId, setConfirmRevertId] = useState<string | null>(null);
@@ -154,7 +156,7 @@ export const AlertsAndLogsView: React.FC = () => {
                       </div>
                     </div>
 
-                    {isPending && currentRole !== 'warehouse' && (
+                    {isPending && canEditAlerts && (
                       <div className="flex flex-wrap items-center gap-2">
                         <input
                           type="text"
@@ -221,7 +223,7 @@ export const AlertsAndLogsView: React.FC = () => {
                       <td className="py-3.5 px-4 text-right">
                         {b.reverted ? (
                           <span className="text-sm font-semibold text-slate-500">已撤销</span>
-                        ) : currentRole === 'admin' ? (
+                        ) : canDeleteAlerts ? (
                           <button
                             type="button"
                             onClick={() => setConfirmRevertId(b.id)}
@@ -231,7 +233,7 @@ export const AlertsAndLogsView: React.FC = () => {
                             整批撤销
                           </button>
                         ) : (
-                          <span className="text-sm text-slate-400">仅管理员可撤销</span>
+                          <span className="text-sm text-slate-400">无撤销权限</span>
                         )}
                       </td>
                     </tr>

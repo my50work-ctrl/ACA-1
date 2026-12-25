@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   CalendarRange,
   Download,
+  FileSpreadsheet,
   LayoutList,
   Pencil,
   Pin,
@@ -9,6 +10,7 @@ import {
   Search,
   Table2,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { ColumnHeaderControl, type TableSortState } from './ColumnHeaderControl';
 import { StatusBlock } from './StatusBadge';
@@ -21,6 +23,7 @@ import { ReportVersionStamp } from './ReportVersionStamp';
 import { MatrixHScrollbar } from './MatrixHScrollbar';
 import { MonthCalendarPicker } from './MonthCalendarPicker';
 import { OrderRowActionMenu } from './OrderRowActionMenu';
+import { POOriginalUploadModal } from './POOriginalUploadModal';
 import { useData } from '../context/DataContext';
 import type { ComputedOrderItem, StockMovement } from '../types';
 import { exportRowsToExcel } from '../utils/excelUtils';
@@ -42,6 +45,11 @@ import {
   computeColumnViewportLayout,
   ensureColumnVisibleOffset,
 } from '../utils/columnSnap';
+import {
+  formatFileSize,
+  getBinaryFile,
+  triggerBinaryDownload,
+} from '../utils/fileVault';
 
 interface AllOrdersReportProps {
   supplierFilter: string;
@@ -111,7 +119,11 @@ export const AllOrdersReport: React.FC<AllOrdersReportProps> = ({
   onEditOrder,
   onCancelTail,
 }) => {
-  const { data, computedItems, currentRole, deleteOrder, showFeedback } = useData();
+  const { data, computedItems, can, deleteOrder, showFeedback } = useData();
+  const canEditOrders = can('orders', 'edit');
+  const canDeleteOrders = can('orders', 'delete');
+  const canUploadOrders = can('orders', 'upload');
+  const canDownloadOrders = can('orders', 'download');
   const [viewMode, setViewMode] = useState<OrderViewMode>('ledger');
   const [outMonthFilter, setOutMonthFilter] = useState('ALL');
   const [inMonthFilter, setInMonthFilter] = useState('ALL');
@@ -119,11 +131,15 @@ export const AllOrdersReport: React.FC<AllOrdersReportProps> = ({
   const [expandedMoveCells, setExpandedMoveCells] = useState<Set<string>>(new Set());
   const [selectedOrderId, setSelectedOrderId] = useState<string>('');
   const [navSearch, setNavSearch] = useState('');
+  const [groupedStatusFilter, setGroupedStatusFilter] = useState<'all' | 'unfulfilled' | 'fulfilled'>(
+    'all'
+  );
   const [tableSort, setTableSort] = useState<TableSortState | null>(null);
   const [colFilters, setColFilters] = useState<Record<string, string[]>>({});
   const [exportOpen, setExportOpen] = useState(false);
   const [exportReview, setExportReview] = useState<ExportReviewDetails | null>(null);
   const [confirmDeleteOrderId, setConfirmDeleteOrderId] = useState<string | null>(null);
+  const [poUploadModalOpen, setPoUploadModalOpen] = useState(false);
 
   // 视图 2（日期矩阵）：日期聚类排序 + 固定日期 + 4 区同步滚动
   const [matrixDateMode, setMatrixDateMode] = useState<'out' | 'in'>('out');
@@ -539,6 +555,7 @@ export const AllOrdersReport: React.FC<AllOrdersReportProps> = ({
   );
 
   const groupedOrders = useMemo(() => {
+    const archiveByOrderId = new Map(data.poArchives.map((a) => [a.orderId, a]));
     const map = new Map<
       string,
       {
@@ -555,6 +572,9 @@ export const AllOrdersReport: React.FC<AllOrdersReportProps> = ({
         totalStock: number;
         hasMovement: boolean;
         hasAnomaly: boolean;
+        sourceFileId?: string;
+        sourceFileName?: string;
+        sourceFileSize?: number;
         items: ComputedOrderItem[];
       }
     >();
@@ -562,6 +582,7 @@ export const AllOrdersReport: React.FC<AllOrdersReportProps> = ({
     for (const c of filteredItems) {
       let g = map.get(c.item.orderId);
       if (!g) {
+        const archive = archiveByOrderId.get(c.item.orderId);
         g = {
           orderId: c.item.orderId,
           orderNo: c.item.orderNo,
@@ -576,6 +597,9 @@ export const AllOrdersReport: React.FC<AllOrdersReportProps> = ({
           totalStock: 0,
           hasMovement: false,
           hasAnomaly: false,
+          sourceFileId: archive?.fileId || c.order?.sourceFileId,
+          sourceFileName: archive?.fileName || c.order?.sourceFileName,
+          sourceFileSize: archive?.fileSize,
           items: [],
         };
         map.set(c.item.orderId, g);
@@ -591,18 +615,31 @@ export const AllOrdersReport: React.FC<AllOrdersReportProps> = ({
     }
 
     return Array.from(map.values()).sort((a, b) => b.orderDate.localeCompare(a.orderDate));
-  }, [filteredItems]);
+  }, [filteredItems, data.poArchives]);
+
+  const groupedOrderStatusCounts = useMemo(() => {
+    let unfulfilled = 0;
+    let fulfilled = 0;
+    for (const g of groupedOrders) {
+      if (g.totalUnfulfilled > 0) unfulfilled += 1;
+      else fulfilled += 1;
+    }
+    return { all: groupedOrders.length, unfulfilled, fulfilled };
+  }, [groupedOrders]);
 
   const visibleNavOrders = useMemo(() => {
     const q = navSearch.trim().toLowerCase();
-    if (!q) return groupedOrders;
-    return groupedOrders.filter(
-      (g) =>
+    return groupedOrders.filter((g) => {
+      if (groupedStatusFilter === 'unfulfilled' && g.totalUnfulfilled <= 0) return false;
+      if (groupedStatusFilter === 'fulfilled' && g.totalUnfulfilled > 0) return false;
+      if (!q) return true;
+      return (
         g.orderNo.toLowerCase().includes(q) ||
         g.supplierName.toLowerCase().includes(q) ||
         (g.projectCode || '').toLowerCase().includes(q)
-    );
-  }, [groupedOrders, navSearch]);
+      );
+    });
+  }, [groupedOrders, groupedStatusFilter, navSearch]);
 
   const activeOrderGroup = useMemo(() => {
     if (!visibleNavOrders.length) return null;
@@ -768,6 +805,54 @@ export const AllOrdersReport: React.FC<AllOrdersReportProps> = ({
           rows,
         });
         showFeedback('success', '已导出带入仓/装柜日期明细的总订单对账 Excel。');
+      },
+    });
+  };
+
+  const handleRequestDownloadOrderSource = (group: (typeof groupedOrders)[number]) => {
+    if (!group.sourceFileId) {
+      showFeedback('error', `订单 ${group.orderNo} 尚未关联原始采购单 Excel 文件。`);
+      return;
+    }
+    const fileId = group.sourceFileId;
+    const fileName = group.sourceFileName || `${group.orderNo}.xlsx`;
+    setExportReview({
+      title: '下载原始采购订单 Excel 前核对',
+      exportType: '采购订单原始归档文件',
+      fileName,
+      supplierScope: group.supplierName,
+      projectScope: group.projectCode || undefined,
+      stats: [
+        { label: '采购单号', value: group.orderNo, tone: 'blue' },
+        { label: '供应商', value: group.supplierName, tone: 'default' },
+        { label: '项目', value: group.projectCode || '—', tone: 'default' },
+        { label: '下单日期', value: group.orderDate || '—', tone: 'default' },
+        { label: '型号行数', value: `${group.items.length} 行`, tone: 'emerald' },
+        { label: '采购总数', value: group.totalOrderQty, tone: 'default' },
+      ],
+      highlights: [
+        '此文件为导入该订单时自动归档的完整原始 Excel 采购订单，保留原表样式、条款与单价信息。',
+        group.sourceFileSize
+          ? `文件大小：${formatFileSize(group.sourceFileSize)}。`
+          : '支持直接归档保存与供应商对账留底。',
+      ],
+      warnings: [
+        `请核对供应商是否为「${group.supplierName}」，防止误将其他供应商的原始采购单发错。`,
+      ],
+      confirmLabel: '确认无误并下载原文件',
+      onConfirm: () => {
+        void (async () => {
+          const stored = await getBinaryFile(fileId);
+          if (!stored) {
+            showFeedback(
+              'error',
+              `未在本地文件库中找到「${fileName}」，请重新上传原始采购单归档。`
+            );
+            return;
+          }
+          triggerBinaryDownload(stored.data, stored.fileName || fileName, stored.mimeType);
+          showFeedback('success', `已下载原始采购订单：${stored.fileName || fileName}`);
+        })();
       },
     });
   };
@@ -1118,8 +1203,8 @@ export const AllOrdersReport: React.FC<AllOrdersReportProps> = ({
                             <OrderRowActionMenu
                               orderNo={c.item.orderNo}
                               modelCode={c.item.modelCode}
-                              canCancelTail={currentRole !== 'warehouse' && c.unfulfilledQty > 0}
-                              canDeleteOrder={currentRole === 'admin'}
+                              canCancelTail={canEditOrders && c.unfulfilledQty > 0}
+                              canDeleteOrder={canDeleteOrders}
                               onCancelTail={() => onCancelTail(c)}
                               onDeleteOrder={() => setConfirmDeleteOrderId(c.item.orderId)}
                             />
@@ -1919,20 +2004,67 @@ export const AllOrdersReport: React.FC<AllOrdersReportProps> = ({
               {/* 左侧订单导航栏 */}
               <aside className="w-full lg:w-[304px] shrink-0 bg-white border border-slate-200 rounded-xl shadow-[0_1px_2px_0_rgba(15,23,42,0.04)] overflow-hidden flex flex-col">
                 <div className="p-3 border-b border-slate-200 bg-teal-50/50 space-y-2">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <span className="text-sm font-bold text-slate-900">
                       订单列表（共 <span className="text-teal-700 tabular-nums">{visibleNavOrders.length}</span> 单）
                     </span>
-                    {navSearch && (
+                    {(navSearch || groupedStatusFilter !== 'all') && (
                       <button
                         type="button"
-                        onClick={() => setNavSearch('')}
+                        onClick={() => {
+                          setNavSearch('');
+                          setGroupedStatusFilter('all');
+                        }}
                         className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
                       >
-                        清除
+                        重置
                       </button>
                     )}
                   </div>
+
+                  {/* 订单状态筛选（全部订单 / 未交齐 / 已交齐） */}
+                  <div
+                    role="group"
+                    aria-label="按订单状态筛选"
+                    className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-white border border-slate-200"
+                  >
+                    {(
+                      [
+                        { key: 'all', label: '全部订单', count: groupedOrderStatusCounts.all },
+                        {
+                          key: 'unfulfilled',
+                          label: '未交齐',
+                          count: groupedOrderStatusCounts.unfulfilled,
+                        },
+                        {
+                          key: 'fulfilled',
+                          label: '已交齐',
+                          count: groupedOrderStatusCounts.fulfilled,
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const active = groupedStatusFilter === opt.key;
+                      return (
+                        <button
+                          key={opt.key}
+                          type="button"
+                          onClick={() => setGroupedStatusFilter(opt.key)}
+                          className={`py-1 px-1.5 rounded-md text-xs font-semibold transition-all cursor-pointer tabular-nums whitespace-nowrap ${
+                            active
+                              ? opt.key === 'unfulfilled'
+                                ? 'bg-amber-600 text-white shadow-xs'
+                                : opt.key === 'fulfilled'
+                                  ? 'bg-emerald-600 text-white shadow-xs'
+                                  : 'bg-slate-900 text-white shadow-xs'
+                              : 'text-slate-600 hover:bg-slate-100'
+                          }`}
+                        >
+                          {opt.label}({opt.count})
+                        </button>
+                      );
+                    })}
+                  </div>
+
                   <div className="relative">
                     <Search className="w-4 h-4 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <input
@@ -1943,6 +2075,17 @@ export const AllOrdersReport: React.FC<AllOrdersReportProps> = ({
                       className="w-full pl-8 pr-2.5 py-1.5 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500"
                     />
                   </div>
+
+                  {canUploadOrders && (
+                    <button
+                      type="button"
+                      onClick={() => setPoUploadModalOpen(true)}
+                      className="w-full min-h-[34px] px-3 py-1.5 rounded-lg bg-sky-700 text-white text-xs font-bold hover:bg-sky-800 inline-flex items-center justify-center gap-1.5 cursor-pointer shadow-xs transition-colors"
+                    >
+                      <Upload className="w-3.5 h-3.5 shrink-0" />
+                      批量上传原单（自动识别匹配）
+                    </button>
+                  )}
                 </div>
 
                 <div className="overflow-y-auto max-h-[38vh] lg:max-h-[calc(100vh-190px)] divide-y divide-slate-200/80">
@@ -1995,6 +2138,11 @@ export const AllOrdersReport: React.FC<AllOrdersReportProps> = ({
                               </span>
                             )}
                             <span className="tabular-nums">{group.orderDate || '—'}</span>
+                            {group.sourceFileId && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] font-semibold">
+                                原Excel
+                              </span>
+                            )}
                           </div>
                           <div className="mt-2 w-full h-1.5 rounded-full bg-slate-200 overflow-hidden">
                             <div
@@ -2057,8 +2205,29 @@ export const AllOrdersReport: React.FC<AllOrdersReportProps> = ({
                           </div>
                         </div>
 
-                        {currentRole !== 'warehouse' && (
-                          <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          {activeOrderGroup.sourceFileId ? (
+                            canDownloadOrders ? (
+                              <button
+                                type="button"
+                                onClick={() => handleRequestDownloadOrderSource(activeOrderGroup)}
+                                title={activeOrderGroup.sourceFileName || '下载原始采购单 Excel'}
+                                className="min-h-[38px] px-3 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 text-emerald-900 text-sm font-semibold hover:bg-emerald-100 inline-flex items-center gap-1.5 cursor-pointer"
+                              >
+                                <FileSpreadsheet className="w-4 h-4 shrink-0" />
+                                下载原采购单 Excel
+                              </button>
+                            ) : null
+                          ) : (
+                            <span
+                              title="请使用左侧「批量上传原单（自动识别匹配）」自动校验并分配采购单原件"
+                              className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-100/80 text-slate-500 text-xs font-medium inline-flex items-center"
+                            >
+                              暂未匹配原单
+                            </span>
+                          )}
+
+                          {canEditOrders && (
                             <button
                               type="button"
                               onClick={() => onEditOrder(activeOrderGroup.orderId)}
@@ -2067,18 +2236,18 @@ export const AllOrdersReport: React.FC<AllOrdersReportProps> = ({
                               <Pencil className="w-4 h-4" />
                               修改订单
                             </button>
-                            {currentRole === 'admin' && (
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteOrderId(activeOrderGroup.orderId)}
-                                className="min-h-[38px] px-3 py-1.5 rounded-lg border border-red-300 bg-red-50 text-red-800 text-sm font-medium hover:bg-red-100 inline-flex items-center gap-1.5 cursor-pointer"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                                删除
-                              </button>
-                            )}
-                          </div>
-                        )}
+                          )}
+                          {canDeleteOrders && (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteOrderId(activeOrderGroup.orderId)}
+                              className="min-h-[38px] px-3 py-1.5 rounded-lg border border-red-300 bg-red-50 text-red-800 text-sm font-medium hover:bg-red-100 inline-flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                              删除
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-sm tabular-nums">
@@ -2358,8 +2527,8 @@ export const AllOrdersReport: React.FC<AllOrdersReportProps> = ({
                                     <OrderRowActionMenu
                                       orderNo={c.item.orderNo}
                                       modelCode={c.item.modelCode}
-                                      canCancelTail={currentRole !== 'warehouse' && c.unfulfilledQty > 0}
-                                      canDeleteOrder={currentRole === 'admin'}
+                                      canCancelTail={canEditOrders && c.unfulfilledQty > 0}
+                                      canDeleteOrder={canDeleteOrders}
                                       onCancelTail={() => onCancelTail(c)}
                                       onDeleteOrder={() => setConfirmDeleteOrderId(c.item.orderId)}
                                     />
@@ -2388,6 +2557,11 @@ export const AllOrdersReport: React.FC<AllOrdersReportProps> = ({
         supplierName={activeSupplier?.name || '全部供应商'}
         items={filteredItems}
         onClose={() => setExportOpen(false)}
+      />
+
+      <POOriginalUploadModal
+        open={poUploadModalOpen}
+        onClose={() => setPoUploadModalOpen(false)}
       />
 
       <ExportReviewModal review={exportReview} onClose={() => setExportReview(null)} />

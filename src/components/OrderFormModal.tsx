@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { Plus, Trash2 } from 'lucide-react';
+import { Plus, RotateCcw, Trash2 } from 'lucide-react';
 import { Modal } from './Modal';
 import { useData } from '../context/DataContext';
 import { addDaysToDate, getTodayDateStr, isValidDateStr, makeSafeId } from '../utils/orderMath';
+import { clearDraft, loadDraft, saveDraft } from '../utils/draftStorage';
 
 interface OrderLineDraft {
   id?: string;
@@ -10,6 +11,18 @@ interface OrderLineDraft {
   orderQty: string;
   note: string;
 }
+
+interface NewOrderFormDraft {
+  supplierId: string;
+  orderNo: string;
+  orderDate: string;
+  plannedDate: string;
+  projectCode: string;
+  note: string;
+  lines: OrderLineDraft[];
+}
+
+const NEW_ORDER_DRAFT_KEY = 'order_form_new_v1';
 
 interface OrderFormModalProps {
   open: boolean;
@@ -41,6 +54,7 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
   const [errorMsg, setErrorMsg] = useState('');
   const [duplicateOrderId, setDuplicateOrderId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [restoredDraft, setRestoredDraft] = useState(false);
 
   const activeSuppliers = data.suppliers.filter((s) => s.active || s.id === supplierId);
 
@@ -48,6 +62,7 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
     if (!open) return;
     setErrorMsg('');
     setDuplicateOrderId(null);
+    setRestoredDraft(false);
     if (editingOrderId) {
       const ord = data.orders.find((o) => o.id === editingOrderId);
       const its = data.orderItems.filter((i) => i.orderId === editingOrderId);
@@ -71,6 +86,25 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
         return;
       }
     }
+
+    const cached = loadDraft<NewOrderFormDraft | null>(NEW_ORDER_DRAFT_KEY, null);
+    if (
+      cached &&
+      (cached.orderNo || cached.note || cached.lines.some((l) => l.modelCode || l.orderQty))
+    ) {
+      setSupplierId(cached.supplierId || data.suppliers.find((s) => s.active)?.id || '');
+      setOrderNo(cached.orderNo || '');
+      setOrderDate(cached.orderDate || getTodayDateStr());
+      setPlannedDate(cached.plannedDate || addDaysToDate(getTodayDateStr(), 90));
+      setProjectCode(cached.projectCode || data.projects[0]?.code || 'AQ');
+      setNote(cached.note || '');
+      setLines(
+        cached.lines.length > 0 ? cached.lines : [{ modelCode: '', orderQty: '', note: '' }]
+      );
+      setRestoredDraft(true);
+      return;
+    }
+
     const today = getTodayDateStr();
     const initialSupplier =
       (defaultSupplierId && defaultSupplierId !== 'ALL' ? defaultSupplierId : '') ||
@@ -84,6 +118,33 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
     setNote('');
     setLines([{ modelCode: '', orderQty: '', note: '' }]);
   }, [open, editingOrderId, defaultSupplierId, data.orders, data.orderItems, data.suppliers, data.projects]);
+
+  // Auto-save unfinished new-order draft to localStorage while open
+  useEffect(() => {
+    if (!open || editingOrderId) return;
+    if (orderNo || note || lines.some((l) => l.modelCode || l.orderQty)) {
+      saveDraft<NewOrderFormDraft>(NEW_ORDER_DRAFT_KEY, {
+        supplierId,
+        orderNo,
+        orderDate,
+        plannedDate,
+        projectCode,
+        note,
+        lines,
+      });
+    }
+  }, [open, editingOrderId, supplierId, orderNo, orderDate, plannedDate, projectCode, note, lines]);
+
+  const handleResetNewOrderDraft = () => {
+    clearDraft(NEW_ORDER_DRAFT_KEY);
+    const today = getTodayDateStr();
+    setOrderNo('');
+    setOrderDate(today);
+    setPlannedDate(addDaysToDate(today, 90));
+    setNote('');
+    setLines([{ modelCode: '', orderQty: '', note: '' }]);
+    setRestoredDraft(false);
+  };
 
   const handleOrderDateChange = (nextDate: string) => {
     setOrderDate(nextDate);
@@ -221,6 +282,7 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
         setErrorMsg(res.message);
         return;
       }
+      clearDraft(NEW_ORDER_DRAFT_KEY);
       showFeedback(
         'success',
         `订单 ${cleanOrderNo}（${validRows.length} 行）已提交至「报表 → 待审批排产表」，线下确认排产并审批通过后将正式流入未交数表与总订单表。`
@@ -268,6 +330,19 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
       }
     >
       <div className="space-y-6">
+        {!editingOrderId && restoredDraft && (
+          <div className="px-3.5 py-2 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs sm:text-sm flex items-center justify-between gap-2">
+            <span>已自动恢复上次未提交的新增订单草稿。</span>
+            <button
+              type="button"
+              onClick={handleResetNewOrderDraft}
+              className="text-amber-800 font-bold underline inline-flex items-center gap-1 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              清空草稿重新填写
+            </button>
+          </div>
+        )}
         {errorMsg && (
           <div className="p-4 rounded-lg bg-red-50 border border-red-300 text-red-900 text-base font-medium flex flex-wrap items-center justify-between gap-3">
             <span>{errorMsg}</span>

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CalendarDays,
@@ -6,8 +6,12 @@ import {
   Clock,
   Download,
   Eye,
+  FileSpreadsheet,
   FileText,
+  Flame,
   PackageCheck,
+  RotateCcw,
+  X,
 } from 'lucide-react';
 import { StatusBlock } from './StatusBadge';
 import { Modal } from './Modal';
@@ -15,6 +19,7 @@ import { CopyableCode } from './CopyableCode';
 import { LabeledProgressBar } from './LabeledProgressBar';
 import { ReportVersionStamp } from './ReportVersionStamp';
 import { ExportReviewModal, type ExportReviewDetails } from './ExportReviewModal';
+import { PackingListBuilderModal } from './PackingListBuilderModal';
 import { useData } from '../context/DataContext';
 import type { ComputedOrderItem } from '../types';
 import { exportUnfulfilledWorkbook } from '../utils/excelUtils';
@@ -22,6 +27,21 @@ import { getTodayDateStr } from '../utils/orderMath';
 import { formatVersionLabel } from '../utils/adminSecurity';
 import { formatShortMonthDay } from '../utils/reconciliationMatrix';
 import { buildUnfulfilledExportSheets } from '../utils/unfulfilledExport';
+import { extractPackQtyFromNote, lookupProductMasterForSku } from '../utils/productCatalog';
+import { computeBoxMultipleQty, type PackingListSelectionInput } from '../utils/packingListBuilder';
+import { usePersistedDraft } from '../utils/draftStorage';
+
+interface UnfulfilledPackingDraft {
+  checkedIds: string[];
+  qtyByItemId: Record<string, string>;
+  packOverrideByItemId: Record<string, string>;
+}
+
+const EMPTY_PACKING_DRAFT: UnfulfilledPackingDraft = {
+  checkedIds: [],
+  qtyByItemId: {},
+  packOverrideByItemId: {},
+};
 
 interface UnfulfilledReportProps {
   supplierFilter: string;
@@ -32,11 +52,31 @@ export const UnfulfilledReport: React.FC<UnfulfilledReportProps> = ({
   supplierFilter,
   searchQuery,
 }) => {
-  const { data, computedItems, showFeedback } = useData();
+  const { data, computedItems, can, addUrgentOrders, showFeedback } = useData();
+  const canDownload = can('unfulfilled', 'download');
+  const canMakePackingList = can('unfulfilled', 'edit') || can('unfulfilled', 'download');
+  const canEditUrgent = can('urgent', 'edit');
+  const canSelectRows = canMakePackingList || canEditUrgent;
+
+  const urgentItemIdSet = useMemo(
+    () => new Set(data.urgentOrders.map((u) => u.orderItemId)),
+    [data.urgentOrders]
+  );
+
   const [projectFilter, setProjectFilter] = useState('ALL');
   const [onlyOverdue, setOnlyOverdue] = useState(false);
   const [viewingItem, setViewingItem] = useState<ComputedOrderItem | null>(null);
   const [exportReview, setExportReview] = useState<ExportReviewDetails | null>(null);
+  const [packingModalOpen, setPackingModalOpen] = useState(false);
+  const [checkedPopoverOpen, setCheckedPopoverOpen] = useState(false);
+
+  const [packingDraft, setPackingDraft, resetPackingDraft] =
+    usePersistedDraft<UnfulfilledPackingDraft>(
+      'unfulfilled_packing_draft_v1',
+      EMPTY_PACKING_DRAFT
+    );
+
+  const checkedIdSet = useMemo(() => new Set(packingDraft.checkedIds), [packingDraft.checkedIds]);
 
   const filtered = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -136,6 +176,225 @@ export const UnfulfilledReport: React.FC<UnfulfilledReportProps> = ({
 
   const activeSupplier = data.suppliers.find((s) => s.id === supplierFilter);
 
+  const itemById = useMemo(
+    () => new Map(computedItems.map((c) => [c.item.id, c])),
+    [computedItems]
+  );
+
+  // Build inferred packQty lookup from PO item notes and stock movement notes so users never have to re-type known pack sizes
+  const inferredPackByModel = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const c of computedItems) {
+      const qty = extractPackQtyFromNote(c.item.note);
+      if (qty && qty > 0) {
+        const key = c.item.modelCode.trim().toUpperCase();
+        if (!map.has(key)) map.set(key, qty);
+      }
+    }
+    for (const mv of data.stockMovements) {
+      const qty = extractPackQtyFromNote(mv.note);
+      if (qty && qty > 0) {
+        const key = mv.modelCode.trim().toUpperCase();
+        if (!map.has(key)) map.set(key, qty);
+      }
+    }
+    return map;
+  }, [computedItems, data.stockMovements]);
+
+  // Anti-leakage: switching to a specific supplier immediately drops any selections belonging to other suppliers
+  useEffect(() => {
+    if (supplierFilter === 'ALL') return;
+    setPackingDraft((prev) => {
+      const keepIds = prev.checkedIds.filter((id) => {
+        const c = itemById.get(id);
+        return c && c.item.supplierId === supplierFilter;
+      });
+      if (keepIds.length === prev.checkedIds.length) return prev;
+      const keepSet = new Set(keepIds);
+      const nextQty: Record<string, string> = {};
+      const nextPack: Record<string, string> = {};
+      for (const [k, v] of Object.entries(prev.qtyByItemId)) {
+        if (keepSet.has(k)) nextQty[k] = v;
+      }
+      for (const [k, v] of Object.entries(prev.packOverrideByItemId)) {
+        if (keepSet.has(k)) nextPack[k] = v;
+      }
+      return {
+        checkedIds: keepIds,
+        qtyByItemId: nextQty,
+        packOverrideByItemId: nextPack,
+      };
+    });
+  }, [supplierFilter, itemById, setPackingDraft]);
+
+  // Toggle an individual order item for packing list (leaves qty BLANK by default!)
+  const toggleOrderItemCheck = (itemId: string) => {
+    setPackingDraft((prev) => {
+      const exists = prev.checkedIds.includes(itemId);
+      if (exists) {
+        const nextQty = { ...prev.qtyByItemId };
+        delete nextQty[itemId];
+        return {
+          ...prev,
+          checkedIds: prev.checkedIds.filter((id) => id !== itemId),
+          qtyByItemId: nextQty,
+        };
+      }
+      return {
+        ...prev,
+        checkedIds: [...prev.checkedIds, itemId],
+      };
+    });
+  };
+
+  // Toggle all orders under a model group
+  const toggleModelGroupCheck = (groupItems: ComputedOrderItem[]) => {
+    const ids = groupItems.map((c) => c.item.id);
+    const allChecked = ids.length > 0 && ids.every((id) => checkedIdSet.has(id));
+    setPackingDraft((prev) => {
+      if (allChecked) {
+        const removeSet = new Set(ids);
+        const nextQty = { ...prev.qtyByItemId };
+        ids.forEach((id) => delete nextQty[id]);
+        return {
+          ...prev,
+          checkedIds: prev.checkedIds.filter((id) => !removeSet.has(id)),
+          qtyByItemId: nextQty,
+        };
+      }
+      const merged = new Set(prev.checkedIds);
+      ids.forEach((id) => merged.add(id));
+      return {
+        ...prev,
+        checkedIds: Array.from(merged),
+      };
+    });
+  };
+
+  const handlePackingQtyChange = (itemId: string, rawVal: string, maxUnfulfilledQty: number) => {
+    if (rawVal === '') {
+      setPackingDraft((prev) => ({
+        ...prev,
+        qtyByItemId: { ...prev.qtyByItemId, [itemId]: '' },
+      }));
+      return;
+    }
+    const parsed = Math.floor(Number(rawVal));
+    if (!Number.isFinite(parsed) || parsed < 0) return;
+    if (parsed > maxUnfulfilledQty) {
+      showFeedback(
+        'warning',
+        `装箱数量不能超过未入仓欠数（上限 ${maxUnfulfilledQty}），已自动限制为 ${maxUnfulfilledQty}`
+      );
+      setPackingDraft((prev) => ({
+        ...prev,
+        qtyByItemId: { ...prev.qtyByItemId, [itemId]: String(maxUnfulfilledQty) },
+      }));
+      return;
+    }
+    setPackingDraft((prev) => ({
+      ...prev,
+      qtyByItemId: { ...prev.qtyByItemId, [itemId]: String(parsed) },
+    }));
+  };
+
+  const handleQuickFillBoxes = (
+    item: ComputedOrderItem,
+    multiple: number,
+    packQty: number
+  ) => {
+    if (!packQty || packQty <= 0) {
+      showFeedback(
+        'warning',
+        `型号 ${item.item.modelCode} 尚未设置「套/箱」箱容，请先在输入框旁填写每箱套数或到「产品库」维护`
+      );
+      return;
+    }
+    const maxUnfulfilledQty = Math.max(0, item.unfulfilledQty);
+    const { qty, capped } = computeBoxMultipleQty(multiple, packQty, maxUnfulfilledQty);
+    setPackingDraft((prev) => ({
+      ...prev,
+      checkedIds: prev.checkedIds.includes(item.item.id)
+        ? prev.checkedIds
+        : [...prev.checkedIds, item.item.id],
+      qtyByItemId: {
+        ...prev.qtyByItemId,
+        [item.item.id]: qty > 0 ? String(qty) : '',
+      },
+    }));
+    if (capped) {
+      showFeedback(
+        'warning',
+        `${multiple} 箱需 ${multiple * packQty} 件，已超过未入仓欠数 ${maxUnfulfilledQty}，自动按欠数上限 ${qty} 填入`
+      );
+    }
+  };
+
+  const validPackingSelections: PackingListSelectionInput[] = useMemo(() => {
+    const list: PackingListSelectionInput[] = [];
+    for (const id of packingDraft.checkedIds) {
+      const c = itemById.get(id);
+      if (!c) continue;
+      if (supplierFilter !== 'ALL' && c.item.supplierId !== supplierFilter) continue;
+      const maxUnfulfilledQty = Math.max(0, c.unfulfilledQty);
+      if (maxUnfulfilledQty <= 0) continue;
+      const rawQty = Math.floor(Number(packingDraft.qtyByItemId[id] || 0));
+      if (!Number.isFinite(rawQty) || rawQty <= 0) continue;
+      const clampedQty = Math.min(rawQty, maxUnfulfilledQty);
+      const packOverride = Number(packingDraft.packOverrideByItemId[id] || 0);
+      list.push({
+        orderItemId: id,
+        shipQty: clampedQty,
+        packQtyOverride: packOverride > 0 ? packOverride : undefined,
+      });
+    }
+    return list;
+  }, [packingDraft, itemById, supplierFilter]);
+
+  const selectedPackingProjectCount = useMemo(() => {
+    const projects = new Set<string>();
+    for (const sel of validPackingSelections) {
+      const c = itemById.get(sel.orderItemId);
+      if (c) projects.add((c.item.projectCode || '默认').toUpperCase());
+    }
+    return projects.size;
+  }, [validPackingSelections, itemById]);
+
+  const checkedItemsList = useMemo(() => {
+    return packingDraft.checkedIds
+      .map((id) => itemById.get(id))
+      .filter((c): c is ComputedOrderItem => {
+        if (!c) return false;
+        if (supplierFilter !== 'ALL' && c.item.supplierId !== supplierFilter) return false;
+        return true;
+      });
+  }, [packingDraft.checkedIds, itemById, supplierFilter]);
+
+  const visibleIdSet = useMemo(
+    () => new Set(filtered.map((c) => c.item.id)),
+    [filtered]
+  );
+
+  const hiddenCheckedItems = useMemo(
+    () => checkedItemsList.filter((c) => !visibleIdSet.has(c.item.id)),
+    [checkedItemsList, visibleIdSet]
+  );
+
+  const checkedOrderCount = checkedItemsList.length;
+
+  const handleAddCheckedToUrgent = () => {
+    const validIds = checkedItemsList.map((c) => c.item.id);
+    if (!validIds.length) return;
+    const res = addUrgentOrders(
+      validIds.map((orderItemId) => ({
+        orderItemId,
+        priority: '特急',
+        source: 'manual_unfulfilled',
+      }))
+    );
+    showFeedback(res.added > 0 || res.updated > 0 ? 'success' : 'warning', res.message);
+  };
+
   const handleExport = () => {
     if (!filtered.length) return;
     const today = getTodayDateStr();
@@ -196,14 +455,17 @@ export const UnfulfilledReport: React.FC<UnfulfilledReportProps> = ({
 
   return (
     <div className="bg-white border border-slate-200/90 rounded-xl shadow-[0_1px_3px_0_rgba(15,23,42,0.05)] flex flex-col">
-      {/* 紧凑冻结工具栏（彩色分区高亮） */}
-      <div className="md:sticky md:top-[45px] z-30 rounded-t-xl flex flex-wrap items-center justify-between gap-2 px-3 py-1 bg-slate-50/90 border-b border-slate-200">
-        <div className="flex flex-wrap items-center gap-2">
+      {/* 紧凑单行冻结工具栏（勾选行时严格保持单行不换行） */}
+      <div
+        data-testid="unfulfilled-toolbar"
+        className="md:sticky md:top-[45px] z-30 rounded-t-xl flex flex-nowrap items-center justify-between gap-2 px-3 py-1.5 bg-slate-50/95 border-b border-slate-200"
+      >
+        <div className="flex flex-nowrap items-center gap-1.5 shrink-0">
           <select
             aria-label="按项目筛选"
             value={projectFilter}
             onChange={(e) => setProjectFilter(e.target.value)}
-            className={`h-8 px-2.5 text-sm font-semibold border rounded-lg cursor-pointer transition-colors focus:outline-none focus:ring-2 focus:ring-sky-300 ${
+            className={`h-8 px-2 text-xs sm:text-sm font-semibold border rounded-lg cursor-pointer transition-colors focus:outline-none focus:ring-2 focus:ring-sky-300 shrink-0 ${
               projectFilter !== 'ALL'
                 ? 'bg-sky-600 border-sky-700 text-white shadow-xs'
                 : 'bg-sky-50 border-sky-300 text-sky-900 hover:bg-sky-100'
@@ -218,7 +480,7 @@ export const UnfulfilledReport: React.FC<UnfulfilledReportProps> = ({
           </select>
 
           <label
-            className={`h-8 px-2.5 rounded-lg border inline-flex items-center gap-1.5 text-sm font-semibold cursor-pointer select-none whitespace-nowrap transition-colors ${
+            className={`h-8 px-2 rounded-lg border inline-flex items-center gap-1 text-xs sm:text-sm font-semibold cursor-pointer select-none whitespace-nowrap shrink-0 transition-colors ${
               onlyOverdue
                 ? 'bg-rose-600 border-rose-700 text-white shadow-xs'
                 : 'bg-rose-50 border-rose-300 text-rose-900 hover:bg-rose-100'
@@ -230,10 +492,10 @@ export const UnfulfilledReport: React.FC<UnfulfilledReportProps> = ({
               onChange={(e) => setOnlyOverdue(e.target.checked)}
               className="w-3.5 h-3.5 accent-rose-700"
             />
-            只看已逾期
+            只看逾期
           </label>
 
-          <div className="hidden lg:flex items-center gap-x-2.5 ml-1 text-xs font-medium text-slate-600">
+          <div className="hidden xl:flex items-center gap-x-2 ml-0.5 text-xs font-medium text-slate-600 shrink-0 whitespace-nowrap">
             <span className="inline-flex items-center gap-1">
               <span className="w-2.5 h-2.5 rounded-xs bg-emerald-600 inline-block" />
               已装
@@ -249,18 +511,163 @@ export const UnfulfilledReport: React.FC<UnfulfilledReportProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto justify-end">
-          <ReportVersionStamp />
-          <button
-            type="button"
-            disabled={!filtered.length}
-            onClick={handleExport}
-            title="导出 2 个工作表：第 1 表按型号合并欠货总数，第 2 表按型号拆开分配到各订单"
-            className="h-8 px-3.5 rounded-lg bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700 shadow-xs disabled:opacity-50 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
-          >
-            <Download className="w-3.5 h-3.5" />
-            导出未交表（按型号汇总）
-          </button>
+        <div className="flex flex-nowrap items-center gap-1.5 shrink-0">
+          <div className="hidden 2xl:flex items-center shrink-0">
+            <ReportVersionStamp />
+          </div>
+          {canSelectRows && (
+            <div className="relative flex flex-nowrap items-center gap-1 shrink-0">
+              {checkedOrderCount > 0 && (
+                <button
+                  type="button"
+                  data-testid="unfulfilled-checked-popover-btn"
+                  onClick={() => setCheckedPopoverOpen((v) => !v)}
+                  className={`h-8 px-2 rounded-lg border text-xs font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+                    hiddenCheckedItems.length > 0
+                      ? 'border-amber-400 bg-amber-50 hover:bg-amber-100 text-amber-950'
+                      : 'border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-900'
+                  }`}
+                  title="查看当前全部已勾选明细（含被筛选隐藏的项目）"
+                >
+                  <span>
+                    已选{checkedOrderCount}
+                    {hiddenCheckedItems.length > 0 ? `(外${hiddenCheckedItems.length})` : ''}
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={checkedOrderCount === 0}
+                onClick={() => {
+                  resetPackingDraft();
+                  setCheckedPopoverOpen(false);
+                }}
+                className="h-8 px-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed text-slate-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                title="清空已勾选的行"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>清空</span>
+              </button>
+
+              {checkedPopoverOpen && checkedOrderCount > 0 && (
+                <div
+                  data-testid="unfulfilled-checked-popover"
+                  className="absolute right-0 top-full mt-1.5 z-40 w-[340px] max-w-[90vw] bg-white border border-slate-300 rounded-xl shadow-xl p-2.5 text-left"
+                >
+                  <div className="flex items-center justify-between pb-1.5 mb-1.5 border-b border-slate-200">
+                    <span className="text-xs font-bold text-slate-900">
+                      已勾选明细（{checkedOrderCount} 项
+                      {hiddenCheckedItems.length > 0
+                        ? `，含当前筛选外 ${hiddenCheckedItems.length} 项`
+                        : ''}
+                      ）
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          resetPackingDraft();
+                          setCheckedPopoverOpen(false);
+                        }}
+                        className="text-[11px] font-semibold text-rose-600 hover:text-rose-800 cursor-pointer"
+                      >
+                        清空全部
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCheckedPopoverOpen(false)}
+                        className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                        aria-label="关闭已勾选清单"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="max-h-60 overflow-y-auto space-y-1">
+                    {checkedItemsList.map((ci) => {
+                      const isHidden = !visibleIdSet.has(ci.item.id);
+                      return (
+                        <div
+                          key={ci.item.id}
+                          className={`flex items-center justify-between gap-2 px-2 py-1 rounded-md text-[11px] border ${
+                            isHidden
+                              ? 'bg-amber-50 border-amber-200 text-amber-950'
+                              : 'bg-slate-50 border-slate-200 text-slate-800'
+                          }`}
+                        >
+                          <div className="min-w-0 truncate">
+                            <span className="font-bold text-sky-800 mr-1">
+                              {ci.item.projectCode}
+                            </span>
+                            <span className="font-mono font-semibold mr-1">
+                              {ci.item.orderNo}
+                            </span>
+                            <span className="font-mono text-slate-900 mr-1">
+                              {ci.item.modelCode}
+                            </span>
+                            <span className="text-slate-500">· {ci.item.supplierName}</span>
+                            {isHidden && (
+                              <span className="ml-1 text-[10px] font-bold text-amber-700">
+                                [筛选外]
+                              </span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => toggleOrderItemCheck(ci.item.id)}
+                            aria-label={`取消勾选 ${ci.item.orderNo} ${ci.item.modelCode}`}
+                            className="p-0.5 text-slate-400 hover:text-rose-600 cursor-pointer shrink-0"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+          {canEditUrgent && (
+            <button
+              type="button"
+              disabled={checkedOrderCount === 0}
+              onClick={handleAddCheckedToUrgent}
+              title="将勾选的未交订单明细加入急货表，通知工厂优先排产"
+              className="h-8 px-2.5 rounded-lg bg-rose-600 text-white text-xs sm:text-sm font-bold hover:bg-rose-700 disabled:opacity-40 disabled:cursor-not-allowed shadow-xs inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+            >
+              <Flame className="w-3.5 h-3.5" />
+              <span>{checkedOrderCount > 0 ? `加入急货(${checkedOrderCount})` : '加入急货'}</span>
+            </button>
+          )}
+          {canMakePackingList && (
+            <button
+              type="button"
+              disabled={validPackingSelections.length === 0}
+              onClick={() => setPackingModalOpen(true)}
+              title="勾选左侧型号并填写数量后，按项目自动拆分并生成固定格式装箱单（不改动库存与订单数）"
+              className="h-8 px-2.5 rounded-lg bg-indigo-600 text-white text-xs sm:text-sm font-bold hover:bg-indigo-700 shadow-xs disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              <span>
+                {validPackingSelections.length > 0
+                  ? `生成装箱单(${validPackingSelections.length}单/${selectedPackingProjectCount}项)`
+                  : '一键生成装箱单'}
+              </span>
+            </button>
+          )}
+          {canDownload && (
+            <button
+              type="button"
+              disabled={!filtered.length}
+              onClick={handleExport}
+              title="导出 2 个工作表：第 1 表按型号合并欠货总数，第 2 表按型号拆开分配到各订单"
+              className="h-8 px-2.5 rounded-lg bg-emerald-600 text-white text-xs sm:text-sm font-semibold hover:bg-emerald-700 shadow-xs disabled:opacity-50 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>导出未交表</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -269,12 +676,17 @@ export const UnfulfilledReport: React.FC<UnfulfilledReportProps> = ({
         <table className="w-full text-center border-collapse">
           <thead className="sticky top-0 z-20 bg-slate-100 text-slate-800 text-xs sm:text-sm font-bold shadow-[0_1px_0_0_rgb(203,213,225)]">
             <tr>
+              {canSelectRows && (
+                <th className="snap-start py-2.5 px-2 border-b border-slate-200 text-center whitespace-nowrap w-10">
+                  勾选
+                </th>
+              )}
               <th className="snap-start py-2.5 px-3 border-b border-slate-200 text-center whitespace-nowrap">型号</th>
               <th className="snap-start py-2.5 px-2 border-b border-slate-200 text-center whitespace-nowrap">
                 未交单数
               </th>
-              <th className="snap-start py-2.5 px-3 border-b border-slate-200 min-w-[300px] text-center">
-                未交订单明细（按交期先后）
+              <th className="snap-start py-2.5 px-3 border-b border-slate-200 min-w-[340px] text-center">
+                未交订单明细（按交期先后 · 勾选可做箱单或加入急货）
               </th>
               <th className="snap-start py-2.5 px-2.5 border-b border-slate-200 text-center whitespace-nowrap">供应商</th>
               <th className="snap-start py-2.5 px-3 border-b border-slate-300 bg-slate-100/90 min-w-[210px] text-center whitespace-nowrap">
@@ -290,13 +702,15 @@ export const UnfulfilledReport: React.FC<UnfulfilledReportProps> = ({
               <th className="snap-start py-2.5 px-2.5 border-b border-rose-200 bg-rose-50 text-rose-900 text-center whitespace-nowrap">
                 最长逾期
               </th>
-              <th className="snap-start py-2.5 px-3 border-b border-slate-200 text-center whitespace-nowrap">状态</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-200 text-sm sm:text-base">
             {groupedByModel.length === 0 ? (
               <tr>
-                <td colSpan={7} className="py-16 text-center text-slate-500 text-lg">
+                <td
+                  colSpan={canSelectRows ? 7 : 6}
+                  className="py-16 text-center text-slate-500 text-lg"
+                >
                   当前筛选条件下没有未交欠数记录。
                 </td>
               </tr>
@@ -306,11 +720,33 @@ export const UnfulfilledReport: React.FC<UnfulfilledReportProps> = ({
                   group.orderQtySum > 0
                     ? Math.round((group.totalInSum / group.orderQtySum) * 100)
                     : 0;
+                const groupAllChecked =
+                  group.items.length > 0 &&
+                  group.items.every((c) => checkedIdSet.has(c.item.id));
+                const groupSomeChecked =
+                  !groupAllChecked && group.items.some((c) => checkedIdSet.has(c.item.id));
                 return (
                   <tr
                     key={group.key}
-                    className="hover:bg-slate-50/70 transition-colors align-middle"
+                    className={`hover:bg-slate-50/70 transition-colors align-middle ${
+                      groupAllChecked || groupSomeChecked ? 'bg-indigo-50/30' : ''
+                    }`}
                   >
+                    {canSelectRows && (
+                      <td className="py-3 px-2 text-center">
+                        <input
+                          type="checkbox"
+                          aria-label={`勾选型号 ${group.modelCode}`}
+                          checked={groupAllChecked}
+                          ref={(el) => {
+                            if (el) el.indeterminate = groupSomeChecked;
+                          }}
+                          onChange={() => toggleModelGroupCheck(group.items)}
+                          className="w-4 h-4 accent-indigo-600 cursor-pointer"
+                        />
+                      </td>
+                    )}
+
                     <td className="py-3 px-3.5 text-center whitespace-nowrap">
                       <div className="font-bold text-slate-900 flex justify-center">
                         <CopyableCode value={group.modelCode} label="型号" />
@@ -333,17 +769,65 @@ export const UnfulfilledReport: React.FC<UnfulfilledReportProps> = ({
                       <div className="space-y-1.5">
                         {group.items.map((c) => {
                           const isOverdue = c.overdueDays > 0;
+                          const isChecked = checkedIdSet.has(c.item.id);
+                          const { master } = lookupProductMasterForSku(
+                            c.item.modelCode,
+                            c.item.projectCode,
+                            data.productSkus,
+                            data.productMasters
+                          );
+                          const hasOverridePack = Object.prototype.hasOwnProperty.call(
+                            packingDraft.packOverrideByItemId,
+                            c.item.id
+                          );
+                          const inferredPackQty =
+                            extractPackQtyFromNote(c.item.note) ||
+                            inferredPackByModel.get(c.item.modelCode.trim().toUpperCase());
+                          const packInputValue = hasOverridePack
+                            ? packingDraft.packOverrideByItemId[c.item.id]
+                            : master?.packQty && master.packQty > 0
+                              ? String(master.packQty)
+                              : inferredPackQty
+                                ? String(inferredPackQty)
+                                : '';
+                          const effectivePackQty =
+                            Number(packInputValue) > 0 ? Number(packInputValue) : 0;
+                          const maxUnfulfilledQty = Math.max(0, c.unfulfilledQty);
+                          const enteredQty = packingDraft.qtyByItemId[c.item.id] ?? '';
+
                           return (
                             <div
                               key={c.item.id}
-                              className={`rounded-lg border transition-colors px-2.5 py-1.5 text-xs sm:text-[13px] space-y-1 ${
-                                isOverdue
-                                  ? 'border-rose-200 bg-rose-50/55 hover:bg-rose-50 hover:border-rose-300'
-                                  : 'border-slate-200 bg-slate-50/80 hover:bg-white hover:border-blue-300'
+                              className={`rounded-lg border transition-colors px-2.5 py-1.5 text-xs sm:text-[13px] space-y-1.5 ${
+                                isChecked
+                                  ? 'border-indigo-400 bg-indigo-50/70 ring-1 ring-indigo-200'
+                                  : isOverdue
+                                    ? 'border-rose-200 bg-rose-50/55 hover:bg-rose-50 hover:border-rose-300'
+                                    : 'border-slate-200 bg-slate-50/80 hover:bg-white hover:border-blue-300'
                               }`}
                             >
                               <div className="flex items-center justify-between gap-2">
                                 <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0 text-[12px]">
+                                  {canSelectRows && (
+                                    <input
+                                      type="checkbox"
+                                      aria-label={`勾选订单 ${c.item.orderNo} ${c.item.modelCode}`}
+                                      checked={isChecked}
+                                      onChange={() => toggleOrderItemCheck(c.item.id)}
+                                      className="w-3.5 h-3.5 accent-indigo-600 cursor-pointer shrink-0"
+                                    />
+                                  )}
+                                  {urgentItemIdSet.has(c.item.id) && (
+                                    <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold inline-flex items-center gap-0.5 whitespace-nowrap">
+                                      <Flame className="w-2.5 h-2.5" />
+                                      急货
+                                    </span>
+                                  )}
+                                  {c.item.projectCode && (
+                                    <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-900 font-mono text-[10.5px] font-bold">
+                                      {c.item.projectCode}
+                                    </span>
+                                  )}
                                   <span className="font-bold text-slate-900 whitespace-nowrap">
                                     <CopyableCode value={c.item.orderNo} label="订单号" />
                                   </span>
@@ -382,6 +866,70 @@ export const UnfulfilledReport: React.FC<UnfulfilledReportProps> = ({
                                   共 {c.item.orderQty}
                                 </span>
                               </div>
+
+                              {/* 勾选后显示的装箱数量填写与 1箱/2箱/5箱 快捷填入区 */}
+                              {canMakePackingList && isChecked && (
+                                <div className="pt-1.5 border-t border-indigo-200/80 flex flex-wrap items-center justify-between gap-2 text-xs">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="font-bold text-indigo-900">装箱数：</span>
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      max={maxUnfulfilledQty}
+                                      value={enteredQty}
+                                      onChange={(e) =>
+                                        handlePackingQtyChange(
+                                          c.item.id,
+                                          e.target.value,
+                                          maxUnfulfilledQty
+                                        )
+                                      }
+                                      placeholder="留白，手填"
+                                      className="w-24 h-7 px-2 rounded border border-indigo-300 bg-white font-mono text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                                    />
+                                    <span className="text-[11px] text-amber-800 font-semibold tabular-nums">
+                                      (上限欠数 {maxUnfulfilledQty})
+                                    </span>
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-1">
+                                    <label className="inline-flex items-center gap-1 px-1.5 h-6 rounded border border-indigo-200 bg-white focus-within:border-indigo-500 focus-within:ring-1 focus-within:ring-indigo-300">
+                                      <input
+                                        type="number"
+                                        min={1}
+                                        aria-label={`箱容 ${c.item.orderNo} ${c.item.modelCode}`}
+                                        value={packInputValue}
+                                        onChange={(e) =>
+                                          setPackingDraft((prev) => ({
+                                            ...prev,
+                                            packOverrideByItemId: {
+                                              ...prev.packOverrideByItemId,
+                                              [c.item.id]: e.target.value,
+                                            },
+                                          }))
+                                        }
+                                        placeholder="箱容"
+                                        className="w-12 h-5 bg-transparent font-mono text-[11.5px] font-bold text-indigo-900 text-center focus:outline-none"
+                                      />
+                                      <span className="text-[11px] text-slate-500 font-medium select-none">
+                                        套/箱
+                                      </span>
+                                    </label>
+                                    {[1, 2, 5].map((boxMul) => (
+                                      <button
+                                        key={boxMul}
+                                        type="button"
+                                        onClick={() =>
+                                          handleQuickFillBoxes(c, boxMul, effectivePackQty)
+                                        }
+                                        className="h-6 px-2 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold cursor-pointer transition-colors"
+                                      >
+                                        {boxMul}箱
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
                             </div>
                           );
                         })}
@@ -430,18 +978,6 @@ export const UnfulfilledReport: React.FC<UnfulfilledReportProps> = ({
                         <span className="text-emerald-700 font-semibold">正常</span>
                       )}
                     </td>
-
-                    <td className="py-3 px-3.5 text-sm text-slate-800 text-center whitespace-nowrap">
-                      <div className="flex flex-wrap justify-center gap-1">
-                        {Array.from(group.statuses).map((st) => (
-                          <StatusBlock
-                            key={st}
-                            status={st as ComputedOrderItem['status']}
-                            compact
-                          />
-                        ))}
-                      </div>
-                    </td>
                   </tr>
                 );
               })
@@ -453,7 +989,10 @@ export const UnfulfilledReport: React.FC<UnfulfilledReportProps> = ({
             return (
               <tfoot className="sticky bottom-0 z-20 bg-slate-800 text-white text-sm font-bold shadow-[0_-2px_6px_-1px_rgba(15,23,42,0.18)]">
                 <tr>
-                  <td className="py-2.5 px-3.5 text-center whitespace-nowrap" colSpan={4}>
+                  <td
+                    className="py-2.5 px-3.5 text-center whitespace-nowrap"
+                    colSpan={canSelectRows ? 5 : 4}
+                  >
                     总计（{groupedByModel.length} 个型号 · {filtered.length} 单明细）
                   </td>
                   <td className="py-2 px-3 text-center">
@@ -470,7 +1009,7 @@ export const UnfulfilledReport: React.FC<UnfulfilledReportProps> = ({
                       <span>已交 <strong className="text-sky-300">{totalDeliveredPct}%</strong></span>
                     </div>
                   </td>
-                  <td className="py-2.5 px-3" colSpan={2} />
+                  <td className="py-2.5 px-3" />
                 </tr>
               </tfoot>
             );
@@ -741,6 +1280,13 @@ export const UnfulfilledReport: React.FC<UnfulfilledReportProps> = ({
           );
         })()}
       </Modal>
+
+      <PackingListBuilderModal
+        open={packingModalOpen}
+        onClose={() => setPackingModalOpen(false)}
+        selections={validPackingSelections}
+        onGenerated={() => resetPackingDraft()}
+      />
 
       <ExportReviewModal review={exportReview} onClose={() => setExportReview(null)} />
     </div>

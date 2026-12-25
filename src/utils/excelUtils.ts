@@ -410,3 +410,31 @@ export function exportInventoryLedgerWorkbook(params: {
   XLSX.writeFile(wb, safeName);
 }
 
+export function exportMultiSheetExcel(params: {
+  fileName: string;
+  sheets: { sheetName: string; rows: Record<string, string | number>[] }[];
+}): void {
+  const wb = XLSX.utils.book_new();
+  let appended = 0;
+  for (const sheet of params.sheets) {
+    if (!sheet.rows || sheet.rows.length === 0) continue;
+    const ws = XLSX.utils.json_to_sheet(sheet.rows);
+    const keys = Object.keys(sheet.rows[0] || {});
+    ws['!cols'] = keys.map((k) => ({ wch: Math.max(12, Math.min(34, k.length * 2 + 4)) }));
+    const safeSheetName = (sheet.sheetName || `Sheet${appended + 1}`)
+      .replace(/[\\/?*[\]:]/g, '_')
+      .slice(0, 31);
+    XLSX.utils.book_append_sheet(wb, ws, safeSheetName || `Sheet${appended + 1}`);
+    appended += 1;
+  }
+  if (appended === 0) {
+    const ws = XLSX.utils.aoa_to_sheet([['暂无可导出数据']]);
+    XLSX.utils.book_append_sheet(wb, ws, '数据明细');
+  }
+  const safeName = params.fileName.endsWith('.xlsx')
+    ? params.fileName
+    : `${params.fileName}.xlsx`;
+  XLSX.writeFile(wb, safeName);
+}
+
+

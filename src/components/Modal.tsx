@@ -6,15 +6,16 @@ interface ModalProps {
   title: string;
   subtitle?: string;
   onClose: () => void;
-  size?: 'md' | 'lg' | 'xl';
+  size?: 'md' | 'lg' | 'xl' | 'full';
   children: React.ReactNode;
   footer?: React.ReactNode;
 }
 
-const SIZE_CLASSES: Record<'md' | 'lg' | 'xl', string> = {
+const SIZE_CLASSES: Record<'md' | 'lg' | 'xl' | 'full', string> = {
   md: 'max-w-xl',
   lg: 'max-w-3xl',
   xl: 'max-w-6xl',
+  full: 'max-w-[96vw] xl:max-w-[1380px]',
 };
 
 export const Modal: React.FC<ModalProps> = ({

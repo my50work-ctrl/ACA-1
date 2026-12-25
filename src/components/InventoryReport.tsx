@@ -58,7 +58,9 @@ export const InventoryReport: React.FC<InventoryReportProps> = ({
   searchQuery,
   onOpenImportInventory,
 }) => {
-  const { computedItems, data, showFeedback } = useData();
+  const { computedItems, data, can, showFeedback } = useData();
+  const canUploadInventory = can('inventory', 'upload');
+  const canDownloadInventory = can('inventory', 'download');
   const [viewMode, setViewMode] = useState<'ledger' | 'model'>('ledger');
   const [onlyWithStock, setOnlyWithStock] = useState(false);
 
@@ -576,23 +578,27 @@ export const InventoryReport: React.FC<InventoryReportProps> = ({
               </span>
             </div>
           )}
-          <button
-            type="button"
-            disabled={ledger.rows.length === 0}
-            onClick={handleExportLedger}
-            className="flex-1 sm:flex-none h-8 px-3 rounded-lg border border-emerald-700 bg-emerald-50 text-emerald-900 text-xs sm:text-sm font-semibold hover:bg-emerald-100 disabled:opacity-50 inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
-          >
-            <Download className="w-3.5 h-3.5" />
-            导出库存统计表
-          </button>
-          <button
-            type="button"
-            onClick={onOpenImportInventory}
-            className="flex-1 sm:flex-none h-8 px-3 rounded-lg bg-emerald-700 text-white text-xs sm:text-sm font-semibold hover:bg-emerald-800 inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
-          >
-            <FileSpreadsheet className="w-3.5 h-3.5" />
-            导入更新库存表
-          </button>
+          {canDownloadInventory && (
+            <button
+              type="button"
+              disabled={ledger.rows.length === 0}
+              onClick={handleExportLedger}
+              className="flex-1 sm:flex-none h-8 px-3 rounded-lg border border-emerald-700 bg-emerald-50 text-emerald-900 text-xs sm:text-sm font-semibold hover:bg-emerald-100 disabled:opacity-50 inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" />
+              导出库存统计表
+            </button>
+          )}
+          {canUploadInventory && (
+            <button
+              type="button"
+              onClick={onOpenImportInventory}
+              className="flex-1 sm:flex-none h-8 px-3 rounded-lg bg-emerald-700 text-white text-xs sm:text-sm font-semibold hover:bg-emerald-800 inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              导入更新库存表
+            </button>
+          )}
         </div>
       </div>
 

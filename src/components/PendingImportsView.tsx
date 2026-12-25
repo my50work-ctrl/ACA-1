@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronUp,
   ClipboardCheck,
+  Download,
   FileSpreadsheet,
   Package,
   Table2,
@@ -12,21 +13,57 @@ import {
   XCircle,
 } from 'lucide-react';
 import { ConfirmModal } from './ConfirmModal';
+import { ExportReviewModal, type ExportReviewDetails } from './ExportReviewModal';
 import { useData } from '../context/DataContext';
 import type { PendingImportRecord } from '../types';
 import { formatIsoDateTime } from '../utils/adminSecurity';
+import { formatFileSize, getBinaryFile, triggerBinaryDownload } from '../utils/fileVault';
 
 export const PendingImportsView: React.FC = () => {
   const {
     data,
+    can,
     approvePendingImport,
     rejectPendingImport,
     removePendingImportRow,
     showFeedback,
   } = useData();
+  const canEditPending = can('pending', 'edit');
+  const canDeletePending = can('pending', 'delete');
+  const canDownloadPending = can('pending', 'download');
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [rejectTarget, setRejectTarget] = useState<PendingImportRecord | null>(null);
   const [processingId, setProcessingId] = useState<string | null>(null);
+  const [exportReview, setExportReview] = useState<ExportReviewDetails | null>(null);
+
+  const handleRequestDownloadSource = (record: PendingImportRecord) => {
+    if (!record.sourceFileId) return;
+    setExportReview({
+      title: '下载前审核 · 原始采购单 Excel',
+      exportType: '待审批采购单原文件',
+      fileName: record.fileName,
+      supplierScope: record.supplierName || '未指定供应商',
+      isMultiSupplier: false,
+      stats: [
+        { label: '采购单号', value: record.orderNo || '—', tone: 'blue' },
+        { label: '包含明细', value: `${record.payload.rows.length} 行`, tone: 'emerald' },
+        { label: '原文件大小', value: formatFileSize(record.sourceFileSize || 0), tone: 'default' },
+      ],
+      highlights: [
+        '此文件为导入时同步保留的完整原始采购单 Excel，审批通过后将自动归档至「采购订单库」及总订单表按订单分组中。',
+      ],
+      confirmLabel: '确认下载原文件',
+      onConfirm: async () => {
+        const stored = await getBinaryFile(record.sourceFileId!);
+        if (!stored) {
+          showFeedback('error', '未找到原始 Excel 文件缓存，请重新导入。');
+          return;
+        }
+        triggerBinaryDownload(stored.data, stored.fileName, stored.mimeType);
+        showFeedback('success', `已下载原始采购单「${stored.fileName}」。`);
+      },
+    });
+  };
 
   const toggleExpand = (id: string) => {
     setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -175,6 +212,17 @@ export const PendingImportsView: React.FC = () => {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {canDownloadPending && record.sourceFileId && (
+                      <button
+                        type="button"
+                        onClick={() => handleRequestDownloadSource(record)}
+                        title={`下载原始采购单（${formatFileSize(record.sourceFileSize || 0)}）`}
+                        className="h-9 px-3 rounded-lg border border-blue-300 bg-blue-50 text-blue-900 text-xs sm:text-sm font-semibold hover:bg-blue-100 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                      >
+                        <Download className="w-4 h-4" />
+                        原文件
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => toggleExpand(record.id)}
@@ -192,24 +240,28 @@ export const PendingImportsView: React.FC = () => {
                         </>
                       )}
                     </button>
-                    <button
-                      type="button"
-                      disabled={processingId === record.id}
-                      onClick={() => setRejectTarget(record)}
-                      className="h-9 px-3.5 rounded-lg border border-rose-300 bg-rose-50 text-rose-800 text-xs sm:text-sm font-bold hover:bg-rose-100 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-50"
-                    >
-                      <XCircle className="w-4 h-4" />
-                      驳回删除
-                    </button>
-                    <button
-                      type="button"
-                      disabled={processingId === record.id || rowCount === 0}
-                      onClick={() => void handleApprove(record)}
-                      className="h-9 px-4 rounded-lg bg-emerald-600 text-white text-xs sm:text-sm font-bold hover:bg-emerald-700 shadow-xs inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-50"
-                    >
-                      <CheckCircle2 className="w-4 h-4" />
-                      {processingId === record.id ? '审批写入中...' : '审批通过并流入正式表'}
-                    </button>
+                    {canDeletePending && (
+                      <button
+                        type="button"
+                        disabled={processingId === record.id}
+                        onClick={() => setRejectTarget(record)}
+                        className="h-9 px-3.5 rounded-lg border border-rose-300 bg-rose-50 text-rose-800 text-xs sm:text-sm font-bold hover:bg-rose-100 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-50"
+                      >
+                        <XCircle className="w-4 h-4" />
+                        驳回删除
+                      </button>
+                    )}
+                    {canEditPending && (
+                      <button
+                        type="button"
+                        disabled={processingId === record.id || rowCount === 0}
+                        onClick={() => void handleApprove(record)}
+                        className="h-9 px-4 rounded-lg bg-emerald-600 text-white text-xs sm:text-sm font-bold hover:bg-emerald-700 shadow-xs inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-50"
+                      >
+                        <CheckCircle2 className="w-4 h-4" />
+                        {processingId === record.id ? '审批写入中...' : '审批通过并流入正式表'}
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -411,6 +463,8 @@ export const PendingImportsView: React.FC = () => {
         onConfirm={() => void handleConfirmReject()}
         onCancel={() => setRejectTarget(null)}
       />
+
+      <ExportReviewModal review={exportReview} onClose={() => setExportReview(null)} />
     </div>
   );
 };
