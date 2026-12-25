@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
 import type {
   AlertRecord,
@@ -50,6 +50,7 @@ import {
 import { createAdminPasswordConfig, verifyAdminPassword } from '../utils/adminSecurity';
 import type { FullBackupPackage } from '../utils/dataTransfer';
 import { deleteBinaryFile, importBinaryFiles, saveBinaryFile } from '../utils/fileVault';
+import { fetchRemoteState, saveRemoteState } from '../utils/apiClient';
 import { makeInvoiceCatalogKey } from '../utils/reconciliationBilling';
 import {
   BUILTIN_ADMIN_ACCOUNT_ID,
@@ -676,6 +677,7 @@ const DataContext = createContext<DataContextValue | null>(null);
 
 export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [data, setData] = useState<AppDataState>(() => loadLocalData());
+  const [loading, setLoading] = useState(true);
   const [activeAccountId, setActiveAccountId] = useState<string>(() => {
     try {
       return window.localStorage.getItem(ACTIVE_ACCOUNT_KEY) || BUILTIN_ADMIN_ACCOUNT_ID;
@@ -683,11 +685,102 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return BUILTIN_ADMIN_ACCOUNT_ID;
     }
   });
-  const loading = false;
   const [feedbackBanner, setFeedbackBanner] = useState<{
     type: 'success' | 'error' | 'warning';
     text: string;
   } | null>(null);
+
+  // 后端同步队列：始终只保留最新整库状态，避免并发写入互相覆盖
+  const pendingServerStateRef = useRef<AppDataState | null>(null);
+  const serverSaveRunningRef = useRef(false);
+  const serverSaveFailedRef = useRef(false);
+  const serverRetryTimerRef = useRef<number | null>(null);
+
+  const runServerSaveLoop = useCallback(async function syncLoop(): Promise<void> {
+    if (serverSaveRunningRef.current) return;
+    serverSaveRunningRef.current = true;
+    try {
+      while (pendingServerStateRef.current) {
+        const snapshot = pendingServerStateRef.current;
+        pendingServerStateRef.current = null;
+        const ok = await saveRemoteState(snapshot);
+        if (ok) {
+          serverSaveFailedRef.current = false;
+          if (serverRetryTimerRef.current !== null) {
+            window.clearTimeout(serverRetryTimerRef.current);
+            serverRetryTimerRef.current = null;
+          }
+          continue;
+        }
+        if (!pendingServerStateRef.current) {
+          pendingServerStateRef.current = snapshot;
+        }
+        if (!serverSaveFailedRef.current) {
+          serverSaveFailedRef.current = true;
+          setFeedbackBanner({
+            type: 'warning',
+            text: '后端服务暂不可用，数据已先保存在本机缓存，正在自动重试同步到 MySQL…',
+          });
+        }
+        if (serverRetryTimerRef.current === null) {
+          serverRetryTimerRef.current = window.setTimeout(() => {
+            serverRetryTimerRef.current = null;
+            void syncLoop();
+          }, 5000);
+        }
+        break;
+      }
+    } finally {
+      serverSaveRunningRef.current = false;
+    }
+  }, []);
+
+  // 启动时优先从后端 MySQL 加载；库为空时把本机缓存迁移到服务端；后端不可达时退回本机缓存
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const remote = await fetchRemoteState();
+      if (cancelled) return;
+      if (remote && remote.state) {
+        const normalized = normalizeLoadedState(remote.state);
+        saveLocalData(normalized);
+        setData(normalized);
+      } else if (remote && !remote.state) {
+        let initial: AppDataState;
+        try {
+          const raw = window.localStorage.getItem(LOCAL_STORAGE_KEY);
+          initial = raw
+            ? normalizeLoadedState(JSON.parse(raw) as Partial<AppDataState>)
+            : createEmptyData();
+        } catch {
+          initial = createEmptyData();
+        }
+        saveLocalData(initial);
+        setData(initial);
+        pendingServerStateRef.current = initial;
+        void runServerSaveLoop();
+      } else {
+        setFeedbackBanner({
+          type: 'warning',
+          text: '后端服务暂不可用，当前以本机缓存模式运行；后端恢复后操作会自动同步到 MySQL。',
+        });
+      }
+      setLoading(false);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [runServerSaveLoop]);
+
+  useEffect(
+    () => () => {
+      if (serverRetryTimerRef.current !== null) {
+        window.clearTimeout(serverRetryTimerRef.current);
+        serverRetryTimerRef.current = null;
+      }
+    },
+    []
+  );
 
   const activeAccount: UserAccount = useMemo(() => {
     const found = data.accounts.find((a) => a.id === activeAccountId && a.active);
@@ -745,9 +838,11 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       }
       saveLocalData(next);
+      pendingServerStateRef.current = next;
+      void runServerSaveLoop();
       return next;
     });
-  }, []);
+  }, [runServerSaveLoop]);
 
   /**
    * Commits a business state change atomically while:

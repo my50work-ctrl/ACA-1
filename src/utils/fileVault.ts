@@ -1,4 +1,5 @@
 import * as XLSX from 'xlsx';
+import { apiUrl } from './apiClient';
 
 export interface StoredBinaryFile {
   id: string;
@@ -12,9 +13,32 @@ export interface StoredBinaryFile {
 const DB_NAME = 'oms_file_vault_v1';
 const DB_VERSION = 1;
 const STORE_NAME = 'files';
+const DEFAULT_XLSX_MIME =
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
 // Fallback memory store when IndexedDB is unavailable (e.g. unit tests / restricted contexts)
 const memoryFallbackStore = new Map<string, StoredBinaryFile>();
+
+interface RemoteFileMetadata {
+  id: string;
+  fileName: string;
+  mimeType: string;
+  size: number;
+  savedAt: string;
+}
+
+function canUseRemoteApi(): boolean {
+  return typeof window !== 'undefined' && typeof fetch === 'function';
+}
+
+function decodeHeader(value: string | null): string {
+  if (!value) return '';
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
 
 function hasIndexedDB(): boolean {
   return typeof indexedDB !== 'undefined' && indexedDB !== null;
@@ -34,28 +58,47 @@ function openVaultDB(): Promise<IDBDatabase> {
   });
 }
 
-export async function saveBinaryFile(
-  id: string,
-  fileName: string,
-  buffer: ArrayBuffer,
-  mimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-): Promise<StoredBinaryFile> {
-  const copy = buffer.slice(0);
-  const record: StoredBinaryFile = {
-    id,
-    fileName,
-    mimeType: mimeType || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    size: copy.byteLength,
-    data: copy,
-    savedAt: new Date().toISOString(),
-  };
-
-  memoryFallbackStore.set(id, record);
-
-  if (!hasIndexedDB()) {
-    return record;
+async function fetchRemoteFileList(): Promise<RemoteFileMetadata[] | null> {
+  if (!canUseRemoteApi()) return null;
+  try {
+    const res = await fetch(apiUrl('/api/files'), { cache: 'no-store' });
+    if (!res.ok) return null;
+    const json = (await res.json()) as { ok?: boolean; files?: RemoteFileMetadata[] };
+    if (!json || json.ok === false || !Array.isArray(json.files)) return null;
+    return json.files;
+  } catch {
+    return null;
   }
+}
 
+async function fetchRemoteFile(id: string): Promise<StoredBinaryFile | null> {
+  if (!canUseRemoteApi()) return null;
+  try {
+    const res = await fetch(apiUrl(`/api/files/${encodeURIComponent(id)}`), {
+      cache: 'no-store',
+    });
+    if (!res.ok) return null;
+    const data = await res.arrayBuffer();
+    const record: StoredBinaryFile = {
+      id,
+      fileName: decodeHeader(res.headers.get('X-File-Name')) || id,
+      mimeType:
+        decodeHeader(res.headers.get('X-Mime-Type')) ||
+        res.headers.get('Content-Type') ||
+        'application/octet-stream',
+      size: data.byteLength,
+      data,
+      savedAt: decodeHeader(res.headers.get('X-Saved-At')) || new Date().toISOString(),
+    };
+    memoryFallbackStore.set(id, record);
+    return record;
+  } catch {
+    return null;
+  }
+}
+
+async function saveToIndexedDb(record: StoredBinaryFile): Promise<void> {
+  if (!hasIndexedDB()) return;
   try {
     const db = await openVaultDB();
     await new Promise<void>((resolve, reject) => {
@@ -68,19 +111,10 @@ export async function saveBinaryFile(
   } catch {
     // Keep memoryFallbackStore copy so current session continues working smoothly
   }
-
-  return record;
 }
 
-export async function getBinaryFile(id: string): Promise<StoredBinaryFile | null> {
-  if (!id) return null;
-  const cached = memoryFallbackStore.get(id);
-  if (cached) return cached;
-
-  if (!hasIndexedDB()) {
-    return null;
-  }
-
+async function getFromIndexedDb(id: string): Promise<StoredBinaryFile | null> {
+  if (!hasIndexedDB()) return null;
   try {
     const db = await openVaultDB();
     const record = await new Promise<StoredBinaryFile | null>((resolve, reject) => {
@@ -90,20 +124,14 @@ export async function getBinaryFile(id: string): Promise<StoredBinaryFile | null
       req.onerror = () => reject(req.error ?? new Error('读取归档文件失败'));
     });
     db.close();
-    if (record) {
-      memoryFallbackStore.set(id, record);
-    }
     return record;
   } catch {
     return null;
   }
 }
 
-export async function deleteBinaryFile(id: string): Promise<void> {
-  if (!id) return;
-  memoryFallbackStore.delete(id);
+async function deleteFromIndexedDb(id: string): Promise<void> {
   if (!hasIndexedDB()) return;
-
   try {
     const db = await openVaultDB();
     await new Promise<void>((resolve, reject) => {
@@ -118,10 +146,110 @@ export async function deleteBinaryFile(id: string): Promise<void> {
   }
 }
 
+async function listFromIndexedDb(): Promise<StoredBinaryFile[]> {
+  if (!hasIndexedDB()) return [];
+  try {
+    const db = await openVaultDB();
+    const records = await new Promise<StoredBinaryFile[]>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).getAll();
+      req.onsuccess = () => resolve((req.result as StoredBinaryFile[] | undefined) ?? []);
+      req.onerror = () => reject(req.error ?? new Error('读取归档文件列表失败'));
+    });
+    db.close();
+    return records;
+  } catch {
+    return [];
+  }
+}
+
+export async function saveBinaryFile(
+  id: string,
+  fileName: string,
+  buffer: ArrayBuffer,
+  mimeType = DEFAULT_XLSX_MIME
+): Promise<StoredBinaryFile> {
+  const copy = buffer.slice(0);
+  const resolvedMime = mimeType || DEFAULT_XLSX_MIME;
+  const record: StoredBinaryFile = {
+    id,
+    fileName,
+    mimeType: resolvedMime,
+    size: copy.byteLength,
+    data: copy,
+    savedAt: new Date().toISOString(),
+  };
+
+  memoryFallbackStore.set(id, record);
+
+  // 优先保存到后端 MySQL；失败时退回浏览器 IndexedDB，保证离线可用
+  let savedRemotely = false;
+  if (canUseRemoteApi()) {
+    try {
+      const query = new URLSearchParams({ fileName, mimeType: resolvedMime });
+      const res = await fetch(apiUrl(`/api/files/${encodeURIComponent(id)}?${query.toString()}`), {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: copy,
+      });
+      if (res.ok) {
+        savedRemotely = true;
+        try {
+          const json = (await res.json()) as { file?: { savedAt?: string } };
+          if (json?.file?.savedAt) {
+            record.savedAt = json.file.savedAt;
+          }
+        } catch {
+          // 忽略响应体解析失败
+        }
+      }
+    } catch {
+      savedRemotely = false;
+    }
+  }
+
+  if (!savedRemotely) {
+    await saveToIndexedDb(record);
+  }
+
+  return record;
+}
+
+export async function getBinaryFile(id: string): Promise<StoredBinaryFile | null> {
+  if (!id) return null;
+  const cached = memoryFallbackStore.get(id);
+  if (cached) return cached;
+
+  const remote = await fetchRemoteFile(id);
+  if (remote) return remote;
+
+  const local = await getFromIndexedDb(id);
+  if (local) {
+    memoryFallbackStore.set(id, local);
+    return local;
+  }
+  return null;
+}
+
+export async function deleteBinaryFile(id: string): Promise<void> {
+  if (!id) return;
+  memoryFallbackStore.delete(id);
+
+  if (canUseRemoteApi()) {
+    try {
+      await fetch(apiUrl(`/api/files/${encodeURIComponent(id)}`), { method: 'DELETE' });
+    } catch {
+      // Ignore remote delete errors
+    }
+  }
+
+  await deleteFromIndexedDb(id);
+}
+
 export function triggerBinaryDownload(
   buffer: ArrayBuffer,
   fileName: string,
-  mimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+  mimeType = DEFAULT_XLSX_MIME
 ): void {
   const blob = new Blob([buffer], { type: mimeType });
   const url = URL.createObjectURL(blob);
@@ -195,30 +323,27 @@ export function base64ToArrayBuffer(base64: string): ArrayBuffer {
 }
 
 export async function listAllBinaryFiles(): Promise<StoredBinaryFile[]> {
+  const remoteMetas = await fetchRemoteFileList();
+  if (remoteMetas) {
+    const records = await Promise.all(
+      remoteMetas.map(async (meta) => {
+        if (!meta || !meta.id) return null;
+        return fetchRemoteFile(meta.id);
+      })
+    );
+    return records.filter((rec): rec is StoredBinaryFile => Boolean(rec));
+  }
+
   const map = new Map<string, StoredBinaryFile>();
   for (const [id, rec] of memoryFallbackStore.entries()) {
     map.set(id, rec);
   }
-  if (!hasIndexedDB()) {
-    return Array.from(map.values());
-  }
-  try {
-    const db = await openVaultDB();
-    const records = await new Promise<StoredBinaryFile[]>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).getAll();
-      req.onsuccess = () => resolve((req.result as StoredBinaryFile[] | undefined) ?? []);
-      req.onerror = () => reject(req.error ?? new Error('读取归档文件列表失败'));
-    });
-    db.close();
-    for (const rec of records) {
-      if (rec && rec.id) {
-        map.set(rec.id, rec);
-        memoryFallbackStore.set(rec.id, rec);
-      }
+  const localRecords = await listFromIndexedDb();
+  for (const rec of localRecords) {
+    if (rec && rec.id) {
+      map.set(rec.id, rec);
+      memoryFallbackStore.set(rec.id, rec);
     }
-  } catch {
-    // Fallback to memory records
   }
   return Array.from(map.values());
 }
@@ -274,6 +399,13 @@ export async function getVaultStorageStats(): Promise<{
   fileCount: number;
   totalBytes: number;
 }> {
+  const remoteMetas = await fetchRemoteFileList();
+  if (remoteMetas) {
+    return {
+      fileCount: remoteMetas.length,
+      totalBytes: remoteMetas.reduce((sum, f) => sum + (Number(f.size) || 0), 0),
+    };
+  }
   const all = await listAllBinaryFiles();
   let totalBytes = 0;
   for (const f of all) {
@@ -281,4 +413,3 @@ export async function getVaultStorageStats(): Promise<{
   }
   return { fileCount: all.length, totalBytes };
 }
-
